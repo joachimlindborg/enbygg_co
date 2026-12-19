@@ -1,0 +1,24 @@
+[Unit]
+Description=enbygg smart home
+# The BeagleBone has no battery-backed clock: wait for NTP so rules ("at 07:00")
+# and history get the right time. Needs systemd-time-wait-sync.service enabled.
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+User=enbygg
+Group=enbygg
+StateDirectory=enbygg
+WorkingDirectory=/var/lib/enbygg
+ExecStart=/opt/enbygg/enbygg --config /var/lib/enbygg/config --frontend /opt/enbygg/hass_frontend
+# Choose the first-start admin password instead of reading it from the log:
+#Environment=ENBYGG_ADMIN_PASSWORD=change-me
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
