@@ -134,6 +134,44 @@ enbygg [--config DIR] [--frontend DIR] [--port N] [--safe-mode] [--verbose]
 enbygg plugins     # list the built-in plugins and their settings
 ```
 
+## Running on a BeagleBone Black
+
+The board (ARMv7, 512 MB RAM) is too small to build enbygg itself, so build it on another machine
+with Docker and copy it over ssh. `deploy/beaglebone/` has the scripts; the binary is linked against
+glibc 2.36, so it runs on Debian bookworm and trixie.
+
+```sh
+scripts/fetch-frontend.sh                              # once, and after a frontend update
+deploy/beaglebone/build.sh                             # cross-compiles to dist/bbb/enbygg
+deploy/beaglebone/deploy.sh debian@beaglebone.local    # copies, installs, (re)starts; asks for sudo
+```
+
+`deploy.sh` installs the binary and frontend in `/opt/enbygg` and runs enbygg as the systemd
+service `enbygg`, under its own `enbygg` user, with its configuration in `/var/lib/enbygg/config`.
+The frontend (about 280 MB) is only sent when the board does not have that version yet; running
+`deploy.sh` again updates enbygg and keeps the configuration. The board has no battery-backed
+clock, so the service waits for NTP before it starts.
+
+After the first start, read the `admin` password from `sudo journalctl -u enbygg | grep "owner
+account"`, and set your location in `/var/lib/enbygg/config/enbygg.toml`. Timed rules use enbygg's
+own time zone, not the system's, and it defaults to UTC:
+
+```toml
+[core]
+time_zone = "Europe/Stockholm"
+latitude = 59.33       # for sunrise and sunset
+longitude = 18.07
+
+[demo]
+enabled = false        # once real devices are added
+```
+
+Then `sudo systemctl restart enbygg`, and open `http://<board>:8123`. enbygg speaks plain HTTP
+only: type `http://`, as `https://` gives `SSL_ERROR_RX_RECORD_TOO_LONG` in Firefox. Keep port 8123
+inside your network or a VPN. Through a VPN such as NetBird, its access policy must allow TCP 8123
+(and 1883 for the MQTT broker), not only ssh. Logs: `journalctl -u enbygg -f`. On an SD card,
+`[history] flush = "5m"` or longer saves wear.
+
 ## Areas and devices
 
 Integrations and plugins put their entities on devices, and a device that knows its room (an IKEA
