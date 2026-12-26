@@ -588,6 +588,7 @@ dependencies = [
  "esp-idf-svc",
  "log",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

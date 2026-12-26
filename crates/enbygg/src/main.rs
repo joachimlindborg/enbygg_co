@@ -81,6 +81,9 @@ struct PlcNodesSection {
     /// `[[plc_nodes.modbus]]`: Modbus devices on the nodes' RS-485 buses.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     modbus: Vec<serde_json::Value>,
+    /// The port firmware updates are served to the nodes on (8124); 0 turns updates off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware_port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -618,6 +621,10 @@ fn start_plc_nodes(
             broker,
             storage: config_dir.join(".storage").join("enbygg.plc_nodes"),
             modbus: enbygg_plc_nodes::modbus::devices(&s.modbus)?,
+            firmware_dir: config_dir.join("firmware"),
+            firmware_port: s
+                .firmware_port
+                .unwrap_or(enbygg_plc_nodes::firmware::DEFAULT_PORT),
         },
     )
 }

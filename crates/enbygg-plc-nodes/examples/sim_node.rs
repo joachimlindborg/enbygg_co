@@ -52,6 +52,7 @@ async fn main() {
         ],
         key,
         bus: None,
+        ..NodeConfig::default()
     };
     let (fx_tx, mut fx) = mpsc::unbounded_channel();
     let broker = BrokerConfig {
@@ -80,6 +81,11 @@ async fn main() {
                 }
                 Some(Effect::Save(k, _)) => println!("saved {k}"),
                 Some(Effect::Log(warn, t)) => println!("{}{t}", if warn { "warning: " } else { "" }),
+                Some(Effect::Reboot(why)) => println!("would restart now: {why}"),
+                Some(Effect::TrySettings(v)) => {
+                    println!("would try new settings: {}", v.keys().cloned().collect::<Vec<_>>().join(", "));
+                }
+                Some(Effect::Updated(b)) => println!("would boot the new firmware ({} bytes)", b.len()),
                 None => return,
             },
             _ = tick.tick() => {

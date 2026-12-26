@@ -84,7 +84,48 @@ pub(crate) fn register(hass: &Hass, shared: &Shared) {
     );
 }
 
-fn number(data: &Map<String, Json>, key: &str, default: u16) -> Result<u16, String> {
+/// Claim `node`'s bus for a scan; it is freed when the guard is dropped.
+pub(crate) fn claim(shared: &Shared, node: &str, name: &str) -> Result<impl Drop, String> {
+    if !shared.lock().scans.busy.insert(node.to_string()) {
+        return Err(format!("a scan is already running on {name}'s bus"));
+    }
+    Ok(Busy {
+        shared: shared.clone(),
+        node: node.to_string(),
+    })
+}
+
+/// One raw read through `node` (`read` holds unit, table, address, count and maybe serial
+/// settings): the node's answer, or `None` if it did not answer in time.
+pub(crate) async fn raw_read(
+    shared: &Shared,
+    node: &str,
+    mut read: Json,
+) -> Result<Option<Json>, String> {
+    let (id, rx) = {
+        let mut g = shared.lock();
+        g.scans.next_id = g.scans.next_id.wrapping_add(1);
+        let id = g.scans.next_id;
+        let (tx, rx) = oneshot::channel();
+        g.scans.waiting.insert(id, (node.to_string(), tx));
+        read["cmd"] = json!("bus_read");
+        read["id"] = json!(id);
+        if let Err(e) = g.command(node, read) {
+            g.scans.waiting.remove(&id);
+            return Err(e);
+        }
+        (id, rx)
+    };
+    match tokio::time::timeout(READ_TIMEOUT, rx).await {
+        Ok(Ok(a)) => Ok(Some(a)),
+        _ => {
+            shared.lock().scans.waiting.remove(&id);
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn number(data: &Map<String, Json>, key: &str, default: u16) -> Result<u16, String> {
     match data.get(key) {
         None | Some(Json::Null) => Ok(default),
         Some(v) => v
@@ -107,8 +148,8 @@ async fn run(shared: &Shared, data: &Map<String, Json>) -> Result<Json, String> 
     let last = number(data, "last", DEFAULT_LAST)?;
     let mut scan = Scan::new(table.table(), first, last, DEFAULT_BLOCK)?;
 
-    let (node, key, name, unit, _busy) = {
-        let mut g = shared.lock();
+    let (node, key, name, unit, node_name) = {
+        let g = shared.lock();
         let dev = g
             .buses
             .iter()
@@ -138,15 +179,9 @@ async fn run(shared: &Shared, data: &Map<String, Json>) -> Result<Json, String> 
                 .ok_or("unit must be 1–247")?,
         };
         let node = g.find(&node_name)?;
-        if !g.scans.busy.insert(node.clone()) {
-            return Err(format!("a scan is already running on {node_name}'s bus"));
-        }
-        let busy = Busy {
-            shared: shared.clone(),
-            node: node.clone(),
-        };
-        (node, key, name, unit, busy)
+        (node, key, name, unit, node_name)
     };
+    let _busy = claim(shared, &node, &node_name)?;
     tracing::info!(
         "plc nodes: scanning {name} (unit {unit}) {} {first}–{last}",
         scan::table_name(table.table())
@@ -154,32 +189,14 @@ async fn run(shared: &Shared, data: &Map<String, Json>) -> Result<Json, String> 
 
     let started = Instant::now();
     while let Some((address, count)) = scan.next() {
-        let rx = {
-            let mut g = shared.lock();
-            g.scans.next_id = g.scans.next_id.wrapping_add(1);
-            let id = g.scans.next_id;
-            let (tx, rx) = oneshot::channel();
-            g.scans.waiting.insert(id, (node.clone(), tx));
-            let cmd = json!({
-                "cmd": "bus_read", "id": id, "unit": unit, "table": table,
-                "address": address, "count": count,
-            });
-            if let Err(e) = g.command(&node, cmd) {
-                g.scans.waiting.remove(&id);
-                return Err(e);
-            }
-            (id, rx)
-        };
-        let (id, rx) = rx;
-        let answer = match tokio::time::timeout(READ_TIMEOUT, rx).await {
-            Ok(Ok(a)) => a,
-            _ => {
-                shared.lock().scans.waiting.remove(&id);
-                return Err(format!(
-                    "{name}'s node stopped answering during the scan (after {} reads)",
-                    scan.requests()
-                ));
-            }
+        let read = json!({
+            "unit": unit, "table": table, "address": address, "count": count,
+        });
+        let Some(answer) = raw_read(shared, &node, read).await? else {
+            return Err(format!(
+                "{name}'s node stopped answering during the scan (after {} reads)",
+                scan.requests()
+            ));
         };
         if answer["ok"] == true {
             let values: Vec<u16> = answer["values"]

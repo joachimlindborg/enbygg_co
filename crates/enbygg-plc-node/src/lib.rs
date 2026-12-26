@@ -15,12 +15,15 @@
 
 pub mod bus;
 pub mod protocol;
+pub mod remote;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_bus;
+#[cfg(test)]
+mod tests_remote;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use enbygg_rules::value::Value;
@@ -36,6 +39,8 @@ const WATCH_US: i64 = 60_000_000;
 const MONITOR_US: i64 = 1_000_000;
 /// How often status (scan counts) is sent, and RETAIN values are saved if they changed.
 const STATUS_US: i64 = 60_000_000;
+/// Warnings kept for status.
+const MAX_WARNINGS: usize = 10;
 /// The largest program a node accepts.
 const MAX_SOURCE: usize = 64 * 1024;
 
@@ -85,7 +90,7 @@ impl IoPoint {
 }
 
 /// What the firmware tells the node about itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NodeConfig {
     /// A stable id, the MAC address in hex: `a0b1c2d3e4f5`.
     pub id: String,
@@ -99,6 +104,13 @@ pub struct NodeConfig {
     /// The node's RS-485 port, for people ("PWR-485, GPIO 0/39/46"), if it has one: then
     /// enbygg may send it Modbus devices to poll ([`bus`]).
     pub bus: Option<String>,
+    /// Why the chip last started: `power on`, `software`, `watchdog`, `brownout`, …
+    pub reset_reason: Option<String>,
+    /// The firmware slot it runs from, and its state: `ota_1, new` while an update waits to be
+    /// confirmed.
+    pub slot: Option<String>,
+    /// The largest firmware it can take over Wi-Fi; `None` if it cannot ([`remote`]).
+    pub update_room: Option<u32>,
 }
 
 /// What the node saved earlier (see [`Output::Save`]).
@@ -144,6 +156,16 @@ pub enum Input {
     /// What came back on the bus after a [`Output::BusSend`]: empty if nothing came before its
     /// timeout.
     BusReply { frame: Vec<u8> },
+    /// The Wi-Fi signal, in dBm, now and then.
+    Radio { rssi: i32 },
+    /// Something the firmware wants enbygg to see (Wi-Fi lost, a rollback): kept with the
+    /// node's own warnings in its status.
+    Warn { text: String },
+    /// Bytes of an [`Output::Update`] fetched so far.
+    UpdateProgress { done: u32 },
+    /// An [`Output::Update`] is written and checked (`Ok`: the node then asks for a restart),
+    /// or why not.
+    UpdateDone { result: Result<(), String> },
 }
 
 /// Something for the firmware to do.
@@ -184,6 +206,19 @@ pub enum Output {
         reply_len: usize,
         timeout_ms: u32,
     },
+    /// Restart the chip, once what is queued has gone out.
+    Reboot {
+        reason: String,
+    },
+    /// Fetch this firmware into the other slot, check its SHA-256 against the signed one, and
+    /// answer with [`Input::UpdateDone`]. Boot it only once that says `Ok`; until the new
+    /// firmware reaches the broker it is on trial, and rolled back if it cannot.
+    Update(remote::Update),
+    /// Try these Wi-Fi and broker settings: keep the old ones, restart with the new, and go
+    /// back to the old if the new do not reach the broker.
+    TrySettings {
+        values: BTreeMap<String, String>,
+    },
 }
 
 /// The node's program, as deployed.
@@ -222,6 +257,13 @@ pub struct Node {
     bus: Option<Bus>,
     /// Why the last `bus` message was refused, for status.
     bus_error: Option<String>,
+    /// The Wi-Fi signal last reported, dBm.
+    rssi: Option<i32>,
+    /// The latest warnings, `(uptime in s, text)`, for status.
+    warnings: VecDeque<(i64, String)>,
+    /// A firmware update in progress, or how the last one went, for status.
+    update: Option<Json>,
+    now_us: i64,
     out: Vec<Output>,
 }
 
@@ -261,6 +303,10 @@ impl Node {
             started_us: clock.mono_us,
             bus: None,
             bus_error: None,
+            rssi: None,
+            warnings: VecDeque::new(),
+            update: None,
+            now_us: clock.mono_us,
             out: Vec::new(),
             config,
         };
@@ -317,6 +363,7 @@ impl Node {
     }
 
     pub fn handle(&mut self, input: Input, clock: Clock) -> Vec<Output> {
+        self.now_us = clock.mono_us;
         match input {
             Input::Connected => self.connected(),
             Input::Message { topic, payload } => self.message(&topic, &payload, clock),
@@ -328,6 +375,10 @@ impl Node {
                 }
             }
             Input::Tick => {}
+            Input::Radio { rssi } => self.rssi = Some(rssi),
+            Input::Warn { text } => self.log(true, text),
+            Input::UpdateProgress { done } => self.update_progress(done),
+            Input::UpdateDone { result } => self.update_done(result),
             Input::BusReply { frame } => {
                 if let Some(bus) = self.bus.as_mut() {
                     let mut step = bus::Step::default();
@@ -578,6 +629,13 @@ impl Node {
         for (warn, text) in step.logs {
             self.log(warn, format!("bus: {text}"));
         }
+        if let Some(s) = step.open {
+            self.out.push(Output::BusOpen {
+                baud: s.baud,
+                parity: s.parity,
+                stop_bits: s.stop_bits,
+            });
+        }
         if let Some((frame, reply_len)) = step.send {
             let timeout_ms = self.bus.as_ref().map_or(500, |b| b.config.timeout_ms);
             self.out.push(Output::BusSend {
@@ -809,15 +867,19 @@ impl Node {
                     (None, _) => Err("this node has no Modbus bus set up".to_string()),
                     (_, Err(e)) => Err(e),
                     (Some(bus), Ok(table)) => match (num("unit"), num("address"), num("count")) {
-                        (Some(unit), Some(address), Some(count)) => bus.read_raw(
-                            id,
-                            u8::try_from(unit).unwrap_or(0),
-                            table,
-                            address,
-                            count,
-                            clock.mono_us,
-                            &mut step,
-                        ),
+                        (Some(unit), Some(address), Some(count)) => match serial_of(msg) {
+                            Ok(serial) => bus.read_raw(
+                                id,
+                                u8::try_from(unit).unwrap_or(0),
+                                table,
+                                address,
+                                count,
+                                serial,
+                                clock.mono_us,
+                                &mut step,
+                            ),
+                            Err(e) => Err(e),
+                        },
                         _ => Err("bus_read needs unit, address and count".into()),
                     },
                 };
@@ -827,6 +889,23 @@ impl Node {
                 self.bus_step(step);
                 return;
             }
+            "reboot" => {
+                if self.config.key.is_none() {
+                    self.log(
+                        true,
+                        "a restart must come signed: set the node's key first".into(),
+                    );
+                    return;
+                }
+                self.log(true, "restarting, as enbygg asked".into());
+                self.publish_status();
+                self.out.push(Output::Reboot {
+                    reason: "asked by enbygg".into(),
+                });
+                return;
+            }
+            "update" => self.start_update(msg),
+            "settings" => self.try_settings(msg),
             other => self.log(true, format!("unknown command `{other}`")),
         }
         self.publish_status();
@@ -977,6 +1056,26 @@ impl Node {
         if let Some(up) = uptime_s {
             status["uptime_s"] = json!(up);
         }
+        status["firmware"] = json!(self.config.firmware);
+        if let Some(r) = &self.config.reset_reason {
+            status["reset_reason"] = json!(r);
+        }
+        if let Some(s) = &self.config.slot {
+            status["slot"] = json!(s);
+        }
+        if let Some(r) = self.rssi {
+            status["rssi"] = json!(r);
+        }
+        if !self.warnings.is_empty() {
+            status["warnings"] = self
+                .warnings
+                .iter()
+                .map(|(t, text)| json!({"uptime_s": t, "text": text}))
+                .collect();
+        }
+        if let Some(u) = &self.update {
+            status["update"] = u.clone();
+        }
         self.publish(
             &topic(&self.config.id.clone(), "status"),
             status.to_string().into_bytes(),
@@ -1068,7 +1167,116 @@ impl Node {
     }
 
     fn log(&mut self, warn: bool, text: String) {
+        if warn {
+            if self.warnings.len() >= MAX_WARNINGS {
+                self.warnings.pop_front();
+            }
+            let up = (self.now_us - self.started_us).max(0) / 1_000_000;
+            self.warnings.push_back((up, text.clone()));
+        }
         self.out.push(Output::Log { warn, text });
+    }
+
+    /// `update`: check it, then hand it to the firmware.
+    fn start_update(&mut self, msg: &Json) {
+        if self.config.key.is_none() {
+            self.log(
+                true,
+                "firmware updates must be signed: set the node's key first".into(),
+            );
+            return;
+        }
+        if self
+            .update
+            .as_ref()
+            .is_some_and(|u| u["state"] == "fetching")
+        {
+            self.log(true, "an update is already being fetched".into());
+            return;
+        }
+        match remote::parse_update(msg, self.config.update_room) {
+            Ok(u) => {
+                self.log(
+                    false,
+                    format!("fetching firmware {} ({} KiB)", u.version, u.size / 1024),
+                );
+                self.update = Some(json!({
+                    "state": "fetching", "version": u.version, "size": u.size, "percent": 0,
+                }));
+                self.out.push(Output::Update(u));
+            }
+            Err(e) => {
+                self.update = Some(json!({"state": "refused", "error": e}));
+                self.log(true, format!("update refused: {e}"));
+            }
+        }
+    }
+
+    fn update_progress(&mut self, done: u32) {
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        let size = u["size"].as_u64().unwrap_or(0).max(1);
+        let percent = (u64::from(done) * 100 / size).min(100);
+        // Status goes out every tenth, not on every chunk.
+        if percent / 10 > u["percent"].as_u64().unwrap_or(0) / 10 {
+            u["percent"] = json!(percent);
+            self.publish_status();
+        }
+    }
+
+    fn update_done(&mut self, result: Result<(), String>) {
+        let version = self
+            .update
+            .as_ref()
+            .and_then(|u| u["version"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        match result {
+            Ok(()) => {
+                self.update =
+                    Some(json!({"state": "restarting", "version": version, "percent": 100}));
+                self.log(
+                    false,
+                    format!("firmware {version} is written and checked; restarting into it"),
+                );
+                self.publish_status();
+                self.out.push(Output::Reboot {
+                    reason: format!("firmware update to {version}"),
+                });
+            }
+            Err(e) => {
+                self.update = Some(json!({"state": "failed", "version": version, "error": e}));
+                self.log(true, format!("firmware {version} was not installed: {e}"));
+                self.publish_status();
+            }
+        }
+    }
+
+    /// `settings`: check them, then let the firmware try them.
+    fn try_settings(&mut self, msg: &Json) {
+        let Some(key) = self.config.key.clone() else {
+            self.log(
+                true,
+                "network settings must come signed: set the node's key first".into(),
+            );
+            return;
+        };
+        match remote::parse_settings(msg, &key) {
+            Ok(values) => {
+                let names: Vec<&str> = values.keys().map(String::as_str).collect();
+                self.log(
+                    true,
+                    format!(
+                        "trying new {}; the old settings come back if these do not reach the \
+                         broker",
+                        names.join(", ")
+                    ),
+                );
+                self.publish_status();
+                self.out.push(Output::TrySettings { values });
+            }
+            Err(e) => self.log(true, format!("settings refused: {e}")),
+        }
     }
 
     fn describe_program(&self) -> String {
@@ -1115,4 +1323,30 @@ fn retained_from_json(data: &Json) -> HashMap<String, Value> {
             Some((k.clone(), value))
         })
         .collect()
+}
+
+/// The serial settings a `bus_read` asks for (`baud`, `parity`, `stop_bits`), if any.
+fn serial_of(msg: &Json) -> Result<Option<bus::Serial>, String> {
+    if msg["baud"].is_null() {
+        return Ok(None);
+    }
+    let baud = msg["baud"]
+        .as_u64()
+        .and_then(|b| u32::try_from(b).ok())
+        .ok_or("baud must be a number")?;
+    let parity = match msg["parity"].as_str().unwrap_or("none") {
+        "none" => bus::Parity::None,
+        "even" => bus::Parity::Even,
+        "odd" => bus::Parity::Odd,
+        p => return Err(format!("parity `{p}` is none, even or odd")),
+    };
+    let stop_bits = msg["stop_bits"]
+        .as_u64()
+        .and_then(|s| u8::try_from(s).ok())
+        .unwrap_or(1);
+    Ok(Some(bus::Serial {
+        baud,
+        parity,
+        stop_bits,
+    }))
 }

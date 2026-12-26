@@ -2,3 +2,8 @@
 # default, UART0, is not wired to anything you can reach on this board.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# Firmware updates over Wi-Fi: 16 MB flash, the OTA partition table (partitions-ota.csv, given
+# to espflash when the image is made, see README.md), and a bootloader that rolls back a new
+# firmware that is not confirmed.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

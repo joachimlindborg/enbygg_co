@@ -13,6 +13,8 @@
 
 pub mod client;
 pub mod drive;
+mod find;
+pub mod firmware;
 pub mod modbus;
 mod scan;
 #[cfg(test)]
@@ -50,6 +52,11 @@ pub struct PlcNodesConfig {
     pub storage: PathBuf,
     /// Modbus devices on the nodes' RS-485 buses (`[[plc_nodes.modbus]]`).
     pub modbus: Vec<modbus::ModbusDevice>,
+    /// Where firmware images for `plc_nodes.update_firmware` are: `firmware/` next to
+    /// `enbygg.toml`.
+    pub firmware_dir: PathBuf,
+    /// The port they are served on to the nodes ([`firmware::DEFAULT_PORT`]); 0 turns that off.
+    pub firmware_port: u16,
 }
 
 /// The master key, created on first use.
@@ -143,6 +150,8 @@ struct Inner {
     buses: Vec<modbus::BusDevice>,
     /// Register scans in progress, and the last result of each.
     scans: scan::Scans,
+    /// Firmware images offered to nodes.
+    images: firmware::Images,
 }
 
 type Shared = Arc<Mutex<Inner>>;
@@ -163,6 +172,7 @@ pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
         wanted: BTreeMap::new(),
         buses: Vec::new(),
         scans: scan::Scans::default(),
+        images: firmware::Images::default(),
     }));
     let buses = modbus::add_entities(hass, &Arc::downgrade(&inner), config.modbus);
     inner.lock().buses = buses;
@@ -175,6 +185,12 @@ pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
     tokio::spawn(client::run(config.broker, filters, in_tx, out_rx));
     register_services(hass, &inner);
     scan::register(hass, &inner);
+    find::register(hass, &inner);
+    firmware::register_settings(hass, &inner);
+    if config.firmware_port != 0 {
+        firmware::register(hass, &inner, config.firmware_dir, config.firmware_port);
+        tokio::spawn(firmware::serve(inner.clone(), config.firmware_port));
+    }
 
     let mut bus = hass.bus().subscribe_lossless();
     let shared = inner.clone();
@@ -634,7 +650,18 @@ impl Inner {
         });
         let mut attrs = Map::new();
         for k in [
-            "program", "scans", "overruns", "error", "forced", "secured", "uptime_s",
+            "program",
+            "scans",
+            "overruns",
+            "error",
+            "forced",
+            "secured",
+            "uptime_s",
+            "rssi",
+            "reset_reason",
+            "slot",
+            "warnings",
+            "update",
         ] {
             if !node.status[k].is_null() {
                 attrs.insert(k.into(), node.status[k].clone());
@@ -642,6 +669,10 @@ impl Inner {
         }
         for k in ["board", "firmware", "engine", "io"] {
             attrs.insert(k.into(), node.hello[k].clone());
+        }
+        // The firmware it runs now, also before it says hello again after an update.
+        if node.status["firmware"].is_string() {
+            attrs.insert("firmware".into(), node.status["firmware"].clone());
         }
         attrs.insert("node".into(), json!(id));
         attrs.insert("icon".into(), json!("mdi:chip"));
@@ -835,7 +866,7 @@ fn register_services(hass: &Hass, shared: &Shared) {
         "command",
         desc(
             "Command",
-            "run, stop, trigger, write, force or release on a node.",
+            "run, stop, trigger, write, force, release or reboot on a node.",
         ),
         SupportsResponse::None,
         handler(move |call| {
@@ -843,7 +874,10 @@ fn register_services(hass: &Hass, shared: &Shared) {
             async move {
                 let node = text(&call.data, "node")?;
                 let cmd = text(&call.data, "cmd")?;
-                if !["run", "stop", "trigger", "write", "force", "release"].contains(&cmd.as_str())
+                if ![
+                    "run", "stop", "trigger", "write", "force", "release", "reboot",
+                ]
+                .contains(&cmd.as_str())
                 {
                     return Err(ServiceError::Failed(format!("unknown command `{cmd}`")));
                 }

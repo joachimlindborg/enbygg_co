@@ -58,6 +58,28 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Hide a secret (a Wi-Fi or broker password) inside a signed message: XOR with a keystream of
+/// HMAC-SHA256 blocks under the node's key and `nonce`, as hex. The envelope's signature already
+/// stops tampering; this stops the broker and anyone listening from reading it. `nonce` must
+/// never repeat for one key: the server uses the time and its message counter.
+pub fn hide_secret(key: &[u8], nonce: &str, secret: &str) -> String {
+    to_hex(&keystream_xor(key, nonce, secret.as_bytes()))
+}
+
+/// The other way round of [`hide_secret`]; `None` if it is not hex or not text.
+pub fn reveal_secret(key: &[u8], nonce: &str, hidden: &str) -> Option<String> {
+    String::from_utf8(keystream_xor(key, nonce, &from_hex(hidden)?)).ok()
+}
+
+fn keystream_xor(key: &[u8], nonce: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (i, chunk) in data.chunks(32).enumerate() {
+        let block = hmac_sha256(key, format!("enbygg secret\n{nonce}\n{i}").as_bytes());
+        out.extend(chunk.iter().zip(block).map(|(d, k)| d ^ k));
+    }
+    out
+}
+
 /// HMAC-SHA256 (RFC 2104).
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut k = [0u8; 64];

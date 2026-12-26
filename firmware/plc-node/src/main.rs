@@ -11,6 +11,7 @@ mod board;
 mod board;
 mod clock;
 mod net;
+mod ota;
 // Only boards with an RS-485 port use it.
 #[cfg_attr(not(any(feature = "stamplc", feature = "relay1ch")), allow(dead_code))]
 mod rs485;
@@ -39,6 +40,10 @@ const FIRMWARE: &str = env!("CARGO_PKG_VERSION");
 const ANALOG_EVERY: Duration = Duration::from_millis(100);
 /// How often a lost Wi-Fi connection is tried again.
 const WIFI_RETRY: Duration = Duration::from_secs(10);
+/// How often the Wi-Fi signal is reported.
+const RADIO_EVERY: Duration = Duration::from_secs(30);
+/// How long new network settings have to reach the broker before the old ones come back.
+const SETTINGS_TRIAL: Duration = Duration::from_secs(2 * 60);
 
 fn main() {
     esp_idf_svc::sys::link_patches();
@@ -75,10 +80,30 @@ fn run() -> Result<(), String> {
         options,
     )?;
 
-    let mut wifi = EspWifi::new(peripherals.modem, sysloop, Some(partition)).map_err(e)?;
+    let partition_for_trial = partition.clone();
+    let mut wifi = EspWifi::new(peripherals.modem, sysloop, Some(partition.clone())).map_err(e)?;
     let mac = wifi.sta_netif().get_mac().map_err(e)?;
     let id: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    let mut settings = Settings::load(&nvs, &id);
+    let (mut on_trial, trial_note) = settings::trial(&partition);
+    let mut settings = Settings::load_with(&nvs, &id, on_trial.as_ref());
+    let settings_deadline = on_trial.as_ref().map(|_| Instant::now() + SETTINGS_TRIAL);
+    // Warnings from before the node runs, for its status.
+    let mut early_warnings: Vec<String> = trial_note.into_iter().collect();
+    if on_trial.is_some() {
+        log::warn!("trying new network settings sent by enbygg");
+    }
+    let reset_reason = reset_reason();
+    let (slot, can_update) = ota::slot();
+    if let Some(bad) = esp_idf_svc::ota::EspOta::new()
+        .ok()
+        .and_then(|o| o.get_last_invalid_slot().ok().flatten())
+    {
+        early_warnings.push(format!(
+            "the firmware in {} was rolled back: it did not reach the broker or did not start",
+            bad.label
+        ));
+    }
+    let mut fw_trial = ota::Trial::start();
     log::info!(
         "enbygg PLC node {FIRMWARE}, id {id}, \"{}\" on {}",
         settings.name,
@@ -105,10 +130,17 @@ fn run() -> Result<(), String> {
         id: id.clone(),
         name: settings.name.clone(),
         board: board::BOARD.into(),
-        firmware: FIRMWARE.into(),
+        // The crate's version and the build's: an update's image carries the latter.
+        firmware: match ota::build_version() {
+            Some(build) => format!("{FIRMWARE} {build}"),
+            None => FIRMWARE.into(),
+        },
         io: board.io(),
         key: settings.key.clone(),
         bus: board.rs485.as_ref().map(|p| p.description.to_string()),
+        reset_reason: Some(reset_reason),
+        slot,
+        update_room: can_update.then_some(ota::SLOT_SIZE),
     };
     let start = Instant::now();
     let mut wall = WallClock { tod: 0, weekday: 1 };
@@ -174,16 +206,25 @@ fn run() -> Result<(), String> {
     let _sntp = EspSntp::new_default().map_err(e)?;
 
     let console = console();
+    let (ota_tx, ota_rx) = channel();
     let mut io = Io {
         board: &mut board,
         nvs: &mut nvs,
+        partition: partition_for_trial.clone(),
         down: down.as_ref(),
         screen: Screen {
             name: settings.name.clone(),
             ..Screen::default()
         },
+        host: settings.mqtt_host.clone(),
+        ota: ota_tx,
+        reboot: None,
     };
     io.apply(out);
+    for text in early_warnings {
+        io.apply(node.handle(Input::Warn { text }, now(&mut wall, &settings)));
+    }
+    let mut last_radio = Instant::now();
     let mut last_analog = Instant::now();
     let mut last_wifi = Instant::now();
     loop {
@@ -196,9 +237,14 @@ fn run() -> Result<(), String> {
                     io.screen.ip = Some(ip.ip.to_string());
                 }
             } else {
-                log::warn!("Wi-Fi: lost");
                 io.screen.ip = None;
                 io.screen.broker = false;
+                io.apply(node.handle(
+                    Input::Warn {
+                        text: "Wi-Fi: lost".into(),
+                    },
+                    now(&mut wall, &settings),
+                ));
             }
             online.store(up, Ordering::Relaxed);
         }
@@ -212,6 +258,17 @@ fn run() -> Result<(), String> {
             let input = match up_rx.try_recv() {
                 Ok(net::Up::Connected) => {
                     io.screen.broker = true;
+                    if let Some(text) = fw_trial.confirm() {
+                        log::info!("{text}");
+                    }
+                    if let Some(t) = on_trial.take() {
+                        match settings::commit_trial(&partition, io.nvs, &t) {
+                            Ok(()) => {
+                                log::info!("the new network settings reached the broker: saved")
+                            }
+                            Err(err) => log::error!("cannot save the new network settings: {err}"),
+                        }
+                    }
                     Input::Connected
                 }
                 Ok(net::Up::Message { topic, payload }) => Input::Message { topic, payload },
@@ -238,6 +295,39 @@ fn run() -> Result<(), String> {
             io.apply(node.handle(Input::BusReply { frame }, now(&mut wall, &settings)));
         }
 
+        // A firmware update's progress.
+        while let Ok(ev) = ota_rx.try_recv() {
+            let input = match ev {
+                ota::Event::Progress(done) => Input::UpdateProgress { done },
+                ota::Event::Done(result) => Input::UpdateDone { result },
+            };
+            io.apply(node.handle(input, now(&mut wall, &settings)));
+        }
+
+        // The Wi-Fi signal, now and then.
+        if up && last_radio.elapsed() >= RADIO_EVERY {
+            last_radio = Instant::now();
+            if let Ok(ap) = wifi.driver().get_ap_info() {
+                let rssi = i32::from(ap.signal_strength);
+                io.apply(node.handle(Input::Radio { rssi }, now(&mut wall, &settings)));
+            }
+        }
+
+        // Trials: a new firmware or new settings that never reach the broker are undone.
+        fw_trial.check();
+        if on_trial.is_some() && settings_deadline.is_some_and(|t| Instant::now() >= t) {
+            log::error!("the new network settings did not reach the broker: back to the old ones");
+            settings::drop_trial(&partition);
+            esp_idf_svc::hal::reset::restart();
+        }
+
+        // A restart the node asked for, once its last messages had a moment to go out.
+        if let Some(why) = io.reboot.take() {
+            log::warn!("restarting: {why}");
+            std::thread::sleep(Duration::from_millis(800));
+            esp_idf_svc::hal::reset::restart();
+        }
+
         // Scans and the node's own timers.
         let c = now(&mut wall, &settings);
         if c.mono_us >= node.next_deadline() {
@@ -260,8 +350,14 @@ fn run() -> Result<(), String> {
 struct Io<'a> {
     board: &'a mut board::Board,
     nvs: &'a mut EspNvs<NvsDefault>,
+    partition: EspDefaultNvsPartition,
     down: Option<&'a Sender<net::Down>>,
     screen: Screen,
+    /// The broker's host: updates are fetched from it.
+    host: String,
+    ota: Sender<ota::Event>,
+    /// A restart asked for, and why.
+    reboot: Option<String>,
 }
 
 impl Io<'_> {
@@ -323,6 +419,14 @@ impl Io<'_> {
                 } => {
                     if let Some(p) = &self.board.rs485 {
                         p.send(frame, reply_len, timeout_ms);
+                    }
+                }
+                Output::Reboot { reason } => self.reboot = Some(reason),
+                Output::Update(u) => ota::spawn(self.host.clone(), u, self.ota.clone()),
+                Output::TrySettings { values } => {
+                    match settings::begin_trial(&self.partition, &values) {
+                        Ok(()) => self.reboot = Some("trying new network settings".into()),
+                        Err(err) => log::error!("cannot keep the new settings: {err}"),
                     }
                 }
             }
@@ -412,4 +516,26 @@ fn command(line: &str, nvs: &mut EspNvs<NvsDefault>, settings: &mut Settings, id
         _ => println!("commands: show, set <setting> <value>, erase program, reboot"),
     }
     *settings = Settings::load(nvs, id);
+}
+
+/// Why the chip last started, in words.
+fn reset_reason() -> String {
+    use esp_idf_svc::hal::reset::ResetReason as R;
+    match R::get() {
+        R::PowerOn => "power on",
+        R::ExternalPin => "reset pin",
+        R::Software => "software",
+        R::Panic => "crash",
+        R::InterruptWatchdog | R::TaskWatchdog | R::Watchdog => "watchdog",
+        R::DeepSleep => "deep sleep",
+        R::Brownout => "brownout",
+        R::PowerGlitch => "power glitch",
+        R::Sdio => "SDIO",
+        R::USBPeripheral => "USB",
+        R::JTAG => "JTAG",
+        R::CPULockup => "CPU lockup",
+        R::EfuseError => "eFuse error",
+        R::Unknown => "unknown",
+    }
+    .into()
 }

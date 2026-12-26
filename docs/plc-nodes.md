@@ -122,6 +122,35 @@ when pump house problem turns on
   notify phone "The pump house PLC needs a look"
 ```
 
+`sensor.<node>_plc` also says how the node itself is doing, in its attributes: `firmware` (the
+version and the build's commit), `reset_reason` (why it last started: `power on`, `software`,
+`watchdog`, `brownout`, `crash`, …), `rssi` (the Wi-Fi signal in dBm; below about -80 expect
+trouble), `slot` (the firmware slot, `ota_1, new` while an update is on trial), `warnings` (the
+last ten, with the uptime they came at) and `update` (how the last firmware update went).
+
+## Look after a node from here
+
+Boards with the OTA partition table (the Waveshare Relay-1CH, firmware/plc-node/README.md) can be
+looked after without USB once they are on the network. All of it is signed with the node's key,
+and a node without a key refuses it.
+
+**Update its firmware.** Put the app image in `firmware/` next to `enbygg.toml`, named after the
+board (`waveshare-esp32s3-relay-1ch.bin`), and call `plc_nodes.update_firmware` with
+`node: Relay-1CH` (or `file:` another name). enbygg reads the version from the image, serves it
+on port 8124 (`[plc_nodes] firmware_port`; 0 turns updates off, the rest stays) and tells the node its size and
+SHA-256. The node fetches it from the broker's host into its other slot, refuses it unless the
+hash matches, and restarts into it. The new firmware has five minutes to reach the broker; if it
+does not, or if it crashes first, the node goes back to the old one and says so in `warnings`.
+Only images enbygg offered are served, by their hash; use the app image, not a merged one.
+
+**Change its Wi-Fi or broker.** `plc_nodes.settings` with `node` and any of `wifi_ssid`,
+`wifi_pass`, `mqtt_host`, `mqtt_port`, `mqtt_user`, `mqtt_pass`. The passwords travel hidden
+with the node's key. The node restarts with the new settings, keeps them once they reach the
+broker, and goes back to the old ones if they do not within two minutes (or after a second
+restart). Its key and name stay on the console.
+
+**Restart it.** `plc_nodes.command` with `cmd: reboot`.
+
 ## Try it without hardware
 
 A simulated node runs the same node code on your computer, with a tank instead of pins
@@ -219,6 +248,21 @@ Then call `plc_nodes.modbus_scan` (Developer tools → Actions, or the API) with
 
 Turn what you find into `register` entries next to the device (or into a profile for your model);
 the TCP plugin (`plugins/modbus`) cannot scan yet.
+
+### Find the devices on a bus
+
+Not sure of a device's unit address, or its speed? `plc_nodes.modbus_find` with `node: Relay-1CH`
+tries each unit address on the node's bus (1–247, or `first`/`last`) by reading one holding
+register (`address`, default 0), and lists the units that answer: with a value, or with a
+refusal, which also means something is there. It takes about two minutes for all 247 units.
+
+With `speeds: true` it also tries 2400–115200 baud and even and odd parity, at units 1–16 unless
+you give others, and the answer says at which settings each unit answered. The node goes back
+to the bus's own settings afterwards. The node needs a `[[plc_nodes.modbus]]` device on it for
+its bus to be open; one without a profile is fine.
+
+If nothing answers, the answer says what to check: A and B swapped, GND, termination, and
+whether the device's Modbus is turned on.
 
 ## Real hardware
 
