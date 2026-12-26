@@ -604,6 +604,45 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
             .contains("check the wiring"),
         "{silent}"
     );
+
+    // Finding the devices on the bus: only unit 1 answers, at the bus's speed.
+    let find = |data: Json| {
+        let hass = hass.clone();
+        async move {
+            call(&hass, "plc_nodes", "modbus_find", data)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let found = find(json!({"node": "StamPLC", "last": 4})).await;
+    assert_eq!(
+        found["found"],
+        json!([{"unit": 1, "baud": 9600, "parity": "none", "value": 0}]),
+        "{found}"
+    );
+    assert_eq!(found["tries"], 4);
+    // Trying speeds too: the unit answers only at the one it listens at.
+    let speeds = find(json!({"node": "StamPLC", "last": 2, "speeds": true})).await;
+    assert_eq!(speeds["tries"], 20, "{speeds}");
+    assert_eq!(
+        speeds["found"],
+        json!([{"unit": 1, "baud": 9600, "parity": "none", "value": 0}]),
+        "{speeds}"
+    );
+    // Afterwards the port is back at the bus's speed: polling goes on.
+    regs.lock().insert(213, 202);
+    until("polling after the search", || {
+        state(&hass, "sensor.ventilation_supply_air_temperature").filter(|s| s == "20.2")
+    })
+    .await;
+    // Nothing on a range: advice, not an error.
+    let none = find(json!({"node": "StamPLC", "first": 10, "last": 12})).await;
+    assert_eq!(none["found"], json!([]));
+    assert!(
+        none["hint"].as_str().unwrap().contains("swap them"),
+        "{none}"
+    );
 }
 
 /// The start of an ESP-IDF app image with this version.

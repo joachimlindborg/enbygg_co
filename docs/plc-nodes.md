@@ -249,6 +249,21 @@ Then call `plc_nodes.modbus_scan` (Developer tools → Actions, or the API) with
 Turn what you find into `register` entries next to the device (or into a profile for your model);
 the TCP plugin (`plugins/modbus`) cannot scan yet.
 
+### Find the devices on a bus
+
+Not sure of a device's unit address, or its speed? `plc_nodes.modbus_find` with `node: Relay-1CH`
+tries each unit address on the node's bus (1–247, or `first`/`last`) by reading one holding
+register (`address`, default 0), and lists the units that answer: with a value, or with a
+refusal, which also means something is there. It takes about two minutes for all 247 units.
+
+With `speeds: true` it also tries 2400–115200 baud and even and odd parity, at units 1–16 unless
+you give others, and the answer says at which settings each unit answered. The node goes back
+to the bus's own settings afterwards. The node needs a `[[plc_nodes.modbus]]` device on it for
+its bus to be open; one without a profile is fine.
+
+If nothing answers, the answer says what to check: A and B swapped, GND, termination, and
+whether the device's Modbus is turned on.
+
 ## Real hardware
 
 The firmware is in [`firmware/plc-node`](../firmware/plc-node/README.md): Rust on ESP-IDF, for

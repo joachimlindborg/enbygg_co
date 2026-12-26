@@ -22,6 +22,14 @@ const MAX_SILENT: u32 = 3;
 const DEFAULT_POLL_MS: u64 = 10_000;
 const DEFAULT_TIMEOUT_MS: u32 = 500;
 
+/// A serial setting to try: baud, parity, stop bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Serial {
+    pub baud: u32,
+    pub parity: Parity,
+    pub stop_bits: u8,
+}
+
 /// The serial line's parity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,13 +171,16 @@ enum Job {
         raw: u16,
         on: bool,
     },
-    /// A raw read for a register scan: any unit, any range, answered as numbers.
+    /// A raw read for a register scan: any unit, any range, answered as numbers. With `serial`,
+    /// sent at those settings instead of the bus's (to find a device's speed), and the port goes
+    /// back to the bus's settings after.
     Raw {
         id: u32,
         unit: u8,
         table: Table,
         address: u16,
         count: u16,
+        serial: Option<Serial>,
     },
 }
 
@@ -191,6 +202,8 @@ pub(crate) struct Bus {
     devices: Vec<Device>,
     queue: VecDeque<Job>,
     pending: Option<Job>,
+    /// The settings the port is open at: the bus's, or a probe's.
+    port: Serial,
     /// Values changed since they were last sent.
     changed: bool,
 }
@@ -205,6 +218,8 @@ pub(crate) struct Step {
     pub entities: Vec<(String, Option<String>)>,
     /// Answers to raw reads: `{id, ok, values}` or `{id, ok: false, error, exception?}`.
     pub raw: Vec<Json>,
+    /// Reopen the port with these settings before sending.
+    pub open: Option<Serial>,
 }
 
 impl Bus {
@@ -251,11 +266,17 @@ impl Bus {
                 cfg: cfg.clone(),
             });
         }
+        let port = Serial {
+            baud: config.baud,
+            parity: config.parity,
+            stop_bits: config.stop_bits,
+        };
         Ok(Self {
             config,
             devices,
             queue: VecDeque::new(),
             pending: None,
+            port,
             changed: true,
         })
     }
@@ -286,6 +307,16 @@ impl Bus {
         while let Some(job) = self.queue.pop_front() {
             match self.frame(job) {
                 Ok(frame) => {
+                    let wanted = match job {
+                        Job::Raw {
+                            serial: Some(s), ..
+                        } => s,
+                        _ => self.serial(),
+                    };
+                    if wanted != self.port {
+                        step.open = Some(wanted);
+                        self.port = wanted;
+                    }
                     self.pending = Some(job);
                     step.send = Some(frame);
                     return;
@@ -483,6 +514,15 @@ impl Bus {
         }
     }
 
+    /// The bus's own serial settings.
+    pub fn serial(&self) -> Serial {
+        Serial {
+            baud: self.config.baud,
+            parity: self.config.parity,
+            stop_bits: self.config.stop_bits,
+        }
+    }
+
     /// Read `count` registers (or bits) at `address` from any unit, for a register scan; the
     /// answer comes back in [`Step::raw`] with `id`. It goes ahead of the polling.
     #[allow(clippy::too_many_arguments)]
@@ -493,9 +533,18 @@ impl Bus {
         table: Table,
         address: u16,
         count: u16,
+        serial: Option<Serial>,
         now_us: i64,
         step: &mut Step,
     ) -> Result<(), String> {
+        if let Some(s) = serial
+            && (!matches!(s.baud, 1_200..=115_200) || !matches!(s.stop_bits, 1 | 2))
+        {
+            return Err(format!(
+                "{} baud with {} stop bits is not a setting this node supports",
+                s.baud, s.stop_bits
+            ));
+        }
         if !(1..=247).contains(&unit) {
             return Err(format!("unit address {unit} is not 1–247"));
         }
@@ -514,6 +563,7 @@ impl Bus {
             table,
             address,
             count,
+            serial,
         });
         self.pump(now_us, step);
         Ok(())

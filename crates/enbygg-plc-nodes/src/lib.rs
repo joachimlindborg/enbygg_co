@@ -13,6 +13,7 @@
 
 pub mod client;
 pub mod drive;
+mod find;
 pub mod firmware;
 pub mod modbus;
 mod scan;
@@ -184,6 +185,7 @@ pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
     tokio::spawn(client::run(config.broker, filters, in_tx, out_rx));
     register_services(hass, &inner);
     scan::register(hass, &inner);
+    find::register(hass, &inner);
     if config.firmware_port != 0 {
         firmware::register(hass, &inner, config.firmware_dir, config.firmware_port);
         tokio::spawn(firmware::serve(inner.clone(), config.firmware_port));

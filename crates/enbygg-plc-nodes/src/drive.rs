@@ -75,6 +75,10 @@ pub fn spawn_with_bus(
     tokio::spawn(async move {
         // Carries out what the node asked for; returns the bus's answers to hand back.
         let effects2 = effects.clone();
+        // The simulated devices listen at the speed the bus was first opened at; when the port
+        // is open at another (a search trying speeds), they do not hear and stay silent.
+        let mut device_at = None;
+        let mut port_at = None;
         let mut carry = |out: Vec<Output>| -> Vec<Vec<u8>> {
             let mut replies = Vec::new();
             for o in out {
@@ -95,9 +99,19 @@ pub fn spawn_with_bus(
                     Output::Log { warn, text } => {
                         let _ = effects.send(Effect::Log(warn, text));
                     }
-                    Output::Subscribe(_) | Output::Unsubscribe(_) | Output::BusOpen { .. } => {}
+                    Output::Subscribe(_) | Output::Unsubscribe(_) => {}
+                    Output::BusOpen { baud, parity, .. } => {
+                        port_at = Some((baud, parity));
+                        device_at = device_at.or(port_at);
+                    }
                     Output::BusSend { frame, .. } => {
-                        replies.push(bus.as_mut().map(|b| b(&frame)).unwrap_or_default());
+                        let heard = port_at == device_at;
+                        replies.push(
+                            bus.as_mut()
+                                .filter(|_| heard)
+                                .map(|b| b(&frame))
+                                .unwrap_or_default(),
+                        );
                     }
                     Output::Reboot { reason } => {
                         let _ = effects.send(Effect::Reboot(reason));

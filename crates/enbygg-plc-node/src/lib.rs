@@ -629,6 +629,13 @@ impl Node {
         for (warn, text) in step.logs {
             self.log(warn, format!("bus: {text}"));
         }
+        if let Some(s) = step.open {
+            self.out.push(Output::BusOpen {
+                baud: s.baud,
+                parity: s.parity,
+                stop_bits: s.stop_bits,
+            });
+        }
         if let Some((frame, reply_len)) = step.send {
             let timeout_ms = self.bus.as_ref().map_or(500, |b| b.config.timeout_ms);
             self.out.push(Output::BusSend {
@@ -860,15 +867,19 @@ impl Node {
                     (None, _) => Err("this node has no Modbus bus set up".to_string()),
                     (_, Err(e)) => Err(e),
                     (Some(bus), Ok(table)) => match (num("unit"), num("address"), num("count")) {
-                        (Some(unit), Some(address), Some(count)) => bus.read_raw(
-                            id,
-                            u8::try_from(unit).unwrap_or(0),
-                            table,
-                            address,
-                            count,
-                            clock.mono_us,
-                            &mut step,
-                        ),
+                        (Some(unit), Some(address), Some(count)) => match serial_of(msg) {
+                            Ok(serial) => bus.read_raw(
+                                id,
+                                u8::try_from(unit).unwrap_or(0),
+                                table,
+                                address,
+                                count,
+                                serial,
+                                clock.mono_us,
+                                &mut step,
+                            ),
+                            Err(e) => Err(e),
+                        },
                         _ => Err("bus_read needs unit, address and count".into()),
                     },
                 };
@@ -1305,4 +1316,30 @@ fn retained_from_json(data: &Json) -> HashMap<String, Value> {
             Some((k.clone(), value))
         })
         .collect()
+}
+
+/// The serial settings a `bus_read` asks for (`baud`, `parity`, `stop_bits`), if any.
+fn serial_of(msg: &Json) -> Result<Option<bus::Serial>, String> {
+    if msg["baud"].is_null() {
+        return Ok(None);
+    }
+    let baud = msg["baud"]
+        .as_u64()
+        .and_then(|b| u32::try_from(b).ok())
+        .ok_or("baud must be a number")?;
+    let parity = match msg["parity"].as_str().unwrap_or("none") {
+        "none" => bus::Parity::None,
+        "even" => bus::Parity::Even,
+        "odd" => bus::Parity::Odd,
+        p => return Err(format!("parity `{p}` is none, even or odd")),
+    };
+    let stop_bits = msg["stop_bits"]
+        .as_u64()
+        .and_then(|s| u8::try_from(s).ok())
+        .unwrap_or(1);
+    Ok(Some(bus::Serial {
+        baud,
+        parity,
+        stop_bits,
+    }))
 }
