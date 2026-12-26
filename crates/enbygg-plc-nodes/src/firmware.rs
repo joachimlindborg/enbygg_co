@@ -200,7 +200,10 @@ pub(crate) fn register(hass: &Hass, shared: &Shared, dir: PathBuf, port: u16) {
             }
         }),
     );
+}
 
+/// `plc_nodes.settings`: new Wi-Fi or broker settings for a node. Not tied to the firmware port.
+pub(crate) fn register_settings(hass: &Hass, shared: &Shared) {
     let s = shared.clone();
     hass.register_service(
         PLATFORM,

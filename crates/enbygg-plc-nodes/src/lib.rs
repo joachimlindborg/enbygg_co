@@ -186,6 +186,7 @@ pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
     register_services(hass, &inner);
     scan::register(hass, &inner);
     find::register(hass, &inner);
+    firmware::register_settings(hass, &inner);
     if config.firmware_port != 0 {
         firmware::register(hass, &inner, config.firmware_dir, config.firmware_port);
         tokio::spawn(firmware::serve(inner.clone(), config.firmware_port));

@@ -466,6 +466,9 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_supply_air_temperature").as_deref(),
         Some("unavailable")
     );
+    // Firmware serving is off here (port 0), but network settings are not tied to it.
+    assert!(hass.services().has("plc_nodes", "settings"));
+    assert!(!hass.services().has("plc_nodes", "update_firmware"));
 
     let (bus, regs) = vtc700();
     let (fx_tx, mut fx_rx) = mpsc::unbounded_channel();

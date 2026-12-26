@@ -55,15 +55,18 @@ pub fn slot() -> (Option<String>, bool) {
 
 /// Fetch `u` from `host` on its own thread, reporting on `events`.
 pub fn spawn(host: String, u: Update, events: Sender<Event>) {
+    let thread_events = events.clone();
     let spawned = std::thread::Builder::new()
         .name("ota".into())
         .stack_size(12 * 1024)
         .spawn(move || {
-            let result = fetch(&host, &u, &events);
-            let _ = events.send(Event::Done(result));
+            let result = fetch(&host, &u, &thread_events);
+            let _ = thread_events.send(Event::Done(result));
         });
+    // Without the thread nothing would ever say the update ended, and the node would refuse
+    // every later one as "already being fetched".
     if let Err(e) = spawned {
-        log::error!("cannot start the update: {e}");
+        let _ = events.send(Event::Done(Err(format!("cannot start the download: {e}"))));
     }
 }
 

@@ -890,6 +890,13 @@ impl Node {
                 return;
             }
             "reboot" => {
+                if self.config.key.is_none() {
+                    self.log(
+                        true,
+                        "a restart must come signed: set the node's key first".into(),
+                    );
+                    return;
+                }
                 self.log(true, "restarting, as enbygg asked".into());
                 self.publish_status();
                 self.out.push(Output::Reboot {

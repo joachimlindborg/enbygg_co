@@ -137,7 +137,7 @@ and a node without a key refuses it.
 **Update its firmware.** Put the app image in `firmware/` next to `enbygg.toml`, named after the
 board (`waveshare-esp32s3-relay-1ch.bin`), and call `plc_nodes.update_firmware` with
 `node: Relay-1CH` (or `file:` another name). enbygg reads the version from the image, serves it
-on port 8124 (`[plc_nodes] firmware_port`; 0 turns this off) and tells the node its size and
+on port 8124 (`[plc_nodes] firmware_port`; 0 turns updates off, the rest stays) and tells the node its size and
 SHA-256. The node fetches it from the broker's host into its other slot, refuses it unless the
 hash matches, and restarts into it. The new firmware has five minutes to reach the broker; if it
 does not, or if it crashes first, the node goes back to the old one and says so in `warnings`.

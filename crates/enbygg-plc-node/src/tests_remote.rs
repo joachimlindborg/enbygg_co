@@ -148,6 +148,10 @@ fn reboot_restarts_after_saying_so() {
         i_status.unwrap() < i_reboot.unwrap(),
         "the status goes out first"
     );
+    // A node without a key does not restart for anyone who can reach the broker.
+    let mut t = T::new(false);
+    t.cmd(json!({"cmd": "reboot"}));
+    assert!(!t.out.iter().any(|o| matches!(o, Output::Reboot { .. })));
 }
 
 #[test]

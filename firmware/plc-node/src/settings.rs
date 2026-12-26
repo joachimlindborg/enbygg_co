@@ -128,17 +128,40 @@ pub fn trial(partition: &EspDefaultNvsPartition) -> (Option<TrialSettings>, Opti
     (Some(TrialSettings { values }), None)
 }
 
-/// The settings on trial reached the broker: save them as the node's settings.
+/// The settings on trial reached the broker: save them as the node's settings, all or none. If
+/// one cannot be saved, the ones already written are put back, so the node never keeps half of
+/// them (a new network name with the old password); the trial ends either way.
 pub fn commit_trial(
     partition: &EspDefaultNvsPartition,
     nvs: &mut EspNvs<NvsDefault>,
     trial: &TrialSettings,
 ) -> Result<(), String> {
+    let mut buf = [0u8; 160];
+    let old: Vec<(&str, Option<String>)> = trial
+        .values
+        .keys()
+        .map(|k| {
+            let v = nvs.get_str(k, &mut buf).ok().flatten().map(str::to_string);
+            (k.as_str(), v)
+        })
+        .collect();
+    let mut result = Ok(());
     for (k, v) in &trial.values {
-        set(nvs, k, v)?;
+        if let Err(e) = set(nvs, k, v) {
+            result = Err(e);
+            break;
+        }
+    }
+    if result.is_err() {
+        for (k, v) in &old {
+            let _ = match v {
+                Some(v) => nvs.set_str(k, v).map(|_| true),
+                None => nvs.remove(k),
+            };
+        }
     }
     drop_trial(partition);
-    Ok(())
+    result
 }
 
 pub fn drop_trial(partition: &EspDefaultNvsPartition) {
