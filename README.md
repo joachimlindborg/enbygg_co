@@ -288,6 +288,38 @@ temperature, Wi-Fi signal and whether a firmware update is waiting. First-genera
 (Plug S, 1PM, 2.5, EM, 3EM) are read every few seconds; Gen 2 and later (Plus, Pro, Gen 3 and 4)
 send each change at once over a WebSocket. Add one `[[plugin]]` per Shelly.
 
+### Z-Wave (`use = "zwave"`)
+
+Z-Wave devices through a Z-Wave USB stick (a 500 or 700/800 series controller: Aeotec Z-Stick,
+Zooz, UZB, …), with enbygg's own Z-Wave implementation: no Z-Wave JS, no Node.js.
+
+```toml
+[[plugin]]
+use = "zwave"
+serial = "/dev/serial/by-id/usb-0658_0200-if00"   # `ls /dev/serial/by-id/` lists the sticks
+# host = "192.168.1.5"   # instead: a stick behind a serial-to-TCP bridge (ser2net), and its port
+# port = 4001
+```
+
+On Linux the user enbygg runs as needs to be in the `dialout` group. The stick's own network is
+read on start: each device's type, manufacturer and endpoints, and the controller is put in its
+lifeline group so it reports changes by itself. Sleeping (battery) devices are read when they
+next wake up; press their button to wake one now. What was learned is saved, so restarts are
+quick.
+
+- **Supported:** switches and plugs, dimmers (as lights), multi-channel relays (one entity per
+  channel), meters (energy in kWh for the Energy dashboard, power, voltage, current, gas, water),
+  sensors (temperature, humidity, illuminance, CO₂, …), batteries and binary sensors (motion,
+  door, water leak, smoke, tamper, from Sensor Binary or Notification). A device that stops
+  answering is unavailable until it answers again.
+- **Not yet:** including and excluding devices (use the stick's button or other software, then
+  restart enbygg), security (S0 and S2: devices included securely are not read), configuration
+  parameters, thermostats, covers and locks.
+
+To run enbygg where it cannot open the stick itself, such as in Docker on a Mac,
+`scripts/serial-bridge.py /dev/cu.usbmodem…` serves it on port 4001: set `host =
+"host.docker.internal"`.
+
 ### Other MQTT devices (`use = "mqtt"`)
 
 Many bridges and firmwares announce their values with Home Assistant's MQTT discovery
@@ -445,7 +477,7 @@ scripts/build-plugins.sh                    # dist/plugins/*.wasm
 | `crates/enbygg-plc-nodes` | enbygg's side of its PLC nodes: finds them over MQTT, deploys, forwards states and calls; a simulated node to try it |
 | `crates/enbygg-rules-wasm` | The rules engine for the browser: the docs site's playground |
 | `crates/enbygg-plugin` | Plugin SDK: events, actions, entity types, test harness, WebAssembly export |
-| `crates/enbygg-plugin-host` | Runs plugins natively or in wasmi; network with manifest checks and pinned TLS; supervision |
+| `crates/enbygg-plugin-host` | Runs plugins natively or in wasmi; network and serial ports with manifest checks, pinned TLS; supervision |
 | `crates/enbygg-mqtt` | MQTT 3.1.1 packets and topic filters, no I/O (shared by broker and plugins) |
 | `crates/enbygg-mqtt-broker` | The built-in MQTT broker |
 | `crates/enbygg-modbus` | Modbus RTU and TCP frames, no I/O or `std` (also for ESP32 firmware) |
@@ -457,6 +489,7 @@ scripts/build-plugins.sh                    # dist/plugins/*.wasm
 | `plugins/mqtt` | Devices that announce themselves over MQTT (HA discovery) |
 | `plugins/modbus` | Modbus devices described by profiles (Systemair SAVE included) |
 | `plugins/shelly` | Shelly plugs, relays and meters over their local API, all generations |
+| `plugins/zwave`, `crates/enbygg-zwave` | Z-Wave devices through a USB stick; the Serial API and command classes, no I/O |
 | `plugins/ntfy` | Phone notifications through ntfy |
 
 ## Development
