@@ -587,6 +587,10 @@ impl Node {
             });
         }
         self.feed_entities(step.entities);
+        for answer in step.raw {
+            let t = topic(&self.config.id, "bus_read");
+            self.publish(&t, answer.to_string().into_bytes(), false);
+        }
         // Values go out when a round of reads is done, not after every read.
         let idle = self
             .bus
@@ -787,6 +791,40 @@ impl Node {
                     ),
                     Err(e) => self.log(true, format!("bus: {e}")),
                 }
+                return;
+            }
+            "bus_read" => {
+                let id = msg["id"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                let table = serde_json::from_value::<enbygg_modbus::profile::TableName>(
+                    msg["table"].clone(),
+                )
+                .map(|t| t.table())
+                .map_err(|_| "table must be holding, input, coil or discrete".to_string());
+                let num = |k: &str| msg[k].as_u64().and_then(|n| u16::try_from(n).ok());
+                let mut step = bus::Step::default();
+                let result = match (self.bus.as_mut(), table) {
+                    (None, _) => Err("this node has no Modbus bus set up".to_string()),
+                    (_, Err(e)) => Err(e),
+                    (Some(bus), Ok(table)) => match (num("unit"), num("address"), num("count")) {
+                        (Some(unit), Some(address), Some(count)) => bus.read_raw(
+                            id,
+                            u8::try_from(unit).unwrap_or(0),
+                            table,
+                            address,
+                            count,
+                            clock.mono_us,
+                            &mut step,
+                        ),
+                        _ => Err("bus_read needs unit, address and count".into()),
+                    },
+                };
+                if let Err(e) = result {
+                    step.raw.push(json!({"id": id, "ok": false, "error": e}));
+                }
+                self.bus_step(step);
                 return;
             }
             other => self.log(true, format!("unknown command `{other}`")),

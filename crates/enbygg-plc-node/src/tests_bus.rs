@@ -407,3 +407,79 @@ fn a_node_without_a_port_refuses_bus_settings() {
     assert!(status.get("bus").is_none(), "no port, no bus in status");
     assert!(t.logs().contains("this node has no RS-485 port"));
 }
+
+impl T {
+    fn raw_answers(&self) -> Vec<Json> {
+        self.out
+            .iter()
+            .filter_map(|o| match o {
+                Output::Publish {
+                    topic,
+                    payload,
+                    retain,
+                    ..
+                } if topic.ends_with("/bus_read") => {
+                    assert!(!retain, "scan answers are not retained");
+                    serde_json::from_slice(payload).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_raw_read_for_a_register_scan_answers_with_numbers() {
+    let mut t = T::new(true, Stored::default(), true);
+    // Without a bus there is nothing to read from.
+    t.signed(
+        "cmd",
+        &json!({"cmd": "bus_read", "id": 1, "unit": 1, "table": "holding", "address": 99, "count": 4}),
+    );
+    t.signed("bus", &bus_message());
+    t.signed(
+        "cmd",
+        &json!({"cmd": "bus_read", "id": 2, "unit": 1, "table": "holding", "address": 99, "count": 4}),
+    );
+    // A unit nobody is at, a read too large, and a table that does not exist.
+    t.signed(
+        "cmd",
+        &json!({"cmd": "bus_read", "id": 3, "unit": 9, "table": "input", "address": 0, "count": 2}),
+    );
+    t.signed(
+        "cmd",
+        &json!({"cmd": "bus_read", "id": 4, "unit": 1, "table": "holding", "address": 0, "count": 200}),
+    );
+    t.signed(
+        "cmd",
+        &json!({"cmd": "bus_read", "id": 5, "unit": 1, "table": "eeprom", "address": 0, "count": 1}),
+    );
+    let a = t.raw_answers();
+    let by_id = |id: u64| {
+        a.iter()
+            .find(|x| x["id"] == id)
+            .cloned()
+            .unwrap_or(Json::Null)
+    };
+    assert_eq!(by_id(1)["ok"], false);
+    assert!(
+        by_id(1)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no Modbus bus")
+    );
+    assert_eq!(
+        by_id(2),
+        json!({"id": 2, "ok": true, "values": [0, 2, 0, 0]})
+    );
+    assert_eq!(by_id(3)["error"], "no answer");
+    assert!(by_id(4)["error"].as_str().unwrap().contains("1–125"));
+    assert!(
+        by_id(5)["error"]
+            .as_str()
+            .unwrap()
+            .contains("holding, input")
+    );
+    // The polling carried on around the reads.
+    assert_eq!(t.last()["values"]["fan_level"], 2);
+}

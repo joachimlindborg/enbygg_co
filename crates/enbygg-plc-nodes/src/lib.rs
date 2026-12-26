@@ -14,6 +14,7 @@
 pub mod client;
 pub mod drive;
 pub mod modbus;
+mod scan;
 #[cfg(test)]
 mod tests;
 
@@ -140,6 +141,8 @@ struct Inner {
     wanted: BTreeMap<String, Wanted>,
     /// Modbus devices on the nodes' buses.
     buses: Vec<modbus::BusDevice>,
+    /// Register scans in progress, and the last result of each.
+    scans: scan::Scans,
 }
 
 type Shared = Arc<Mutex<Inner>>;
@@ -159,17 +162,19 @@ pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
         forwarded: BTreeMap::new(),
         wanted: BTreeMap::new(),
         buses: Vec::new(),
+        scans: scan::Scans::default(),
     }));
     let buses = modbus::add_entities(hass, &Arc::downgrade(&inner), config.modbus);
     inner.lock().buses = buses;
     let filters = [
-        "hello", "status", "ack", "monitor", "call", "program", "values",
+        "hello", "status", "ack", "monitor", "call", "program", "values", "bus_read",
     ]
     .iter()
     .map(|leaf| format!("{}/+/{leaf}", protocol::PREFIX))
     .collect();
     tokio::spawn(client::run(config.broker, filters, in_tx, out_rx));
     register_services(hass, &inner);
+    scan::register(hass, &inner);
 
     let mut bus = hass.bus().subscribe_lossless();
     let shared = inner.clone();
@@ -296,6 +301,11 @@ impl Inner {
                 node.status = status;
                 self.update_entities(id);
                 self.send_bus(id);
+            }
+            "bus_read" => {
+                if let Ok(answer) = serde_json::from_slice::<Json>(payload) {
+                    self.scans.answer(id, answer);
+                }
             }
             "values" => {
                 let (Some(node), Ok(v)) =

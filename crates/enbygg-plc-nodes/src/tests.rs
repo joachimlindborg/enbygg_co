@@ -390,6 +390,10 @@ fn vtc700() -> (
         let f = pdu::request_function(body);
         let mut out = [0u8; 256];
         let n = match pdu::parse_request(body) {
+            // Like a real unit, nothing from 900 up: reads that touch it are refused.
+            Ok(ServerRequest::Read { address, count, .. }) if address + count > 900 => {
+                pdu::encode_exception(f, enbygg_modbus::Exception(2), &mut out)
+            }
             Ok(ServerRequest::Read { address, count, .. }) => {
                 let g = r.lock();
                 pdu::encode_registers(
@@ -431,12 +435,16 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         password: None,
         client_id: id.into(),
     };
-    let devices = crate::modbus::devices(&[json!({
-        "node": "StamPLC",
-        "name": "Ventilation",
-        "profile": "systemair-residential",
-        "poll": 1,
-    })])
+    let devices = crate::modbus::devices(&[
+        json!({
+            "node": "StamPLC",
+            "name": "Ventilation",
+            "profile": "systemair-residential",
+            "poll": 1,
+        }),
+        // No profile and no registers: there to be scanned.
+        json!({"node": "StamPLC", "name": "Mystery box", "unit": 2}),
+    ])
     .unwrap();
     crate::start(
         &hass,
@@ -508,4 +516,85 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_supply_air_temperature").filter(|s| s == "20.1")
     })
     .await;
+
+    // A register scan reads the range through the node, skipping what the unit refuses.
+    let scan = |first: u16, last: u16| {
+        let hass = hass.clone();
+        async move {
+            call(
+                &hass,
+                "plc_nodes",
+                "modbus_scan",
+                json!({"device": "Ventilation", "first": first, "last": last}),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    };
+    let first = scan(880, 919).await;
+    assert_eq!(first["found"], 20, "{first}");
+    assert!(first.get("failed").is_none(), "{first}");
+    assert!(
+        first.get("changed").is_none(),
+        "nothing to compare with yet"
+    );
+    let first = scan(95, 105).await;
+    assert_eq!(first["found"], 11);
+    assert_eq!(
+        first["registers"][5],
+        json!({"address": 100, "value": 3, "signed": 3, "hex": "0x0003"})
+    );
+    // Change the fan level, scan again: the changed register is the fan level's.
+    call(
+        &hass,
+        "select",
+        "select_option",
+        json!({"entity_id": "select.ventilation_fan_level", "option": "Low"}),
+    )
+    .await
+    .unwrap();
+    until("the fan level written", || {
+        (regs.lock().get(&100) == Some(&1)).then_some(())
+    })
+    .await;
+    let second = scan(95, 105).await;
+    assert_eq!(
+        second["changed"],
+        json!([{"address": 100, "before": 3, "after": 1}]),
+        "{second}"
+    );
+    // Asking for a device that does not exist says which ones do.
+    let err = call(
+        &hass,
+        "plc_nodes",
+        "modbus_scan",
+        json!({"device": "Boiler"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("there are Ventilation, Mystery box"),
+        "{err}"
+    );
+    // A unit that is not there: the scan gives up after a few silent reads, with advice.
+    let silent = call(
+        &hass,
+        "plc_nodes",
+        "modbus_scan",
+        json!({"device": "Mystery box", "last": 99}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(silent["found"], 0);
+    assert_eq!(silent["requests"], 3);
+    assert!(
+        silent["failed"]
+            .as_str()
+            .unwrap()
+            .contains("check the wiring"),
+        "{silent}"
+    );
 }

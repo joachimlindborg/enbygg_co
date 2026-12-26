@@ -23,6 +23,8 @@ pub mod pdu;
 #[cfg(feature = "profile")]
 pub mod profile;
 pub mod rtu;
+#[cfg(feature = "profile")]
+pub mod scan;
 pub mod tcp;
 
 pub use pdu::{Bits, Error, Exception, Request, Response, ServerRequest, Table, Words};

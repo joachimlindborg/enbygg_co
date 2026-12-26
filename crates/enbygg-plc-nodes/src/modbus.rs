@@ -133,8 +133,20 @@ pub fn devices(list: &[Json]) -> Result<Vec<ModbusDevice>, String> {
             None => None,
         };
         let flag = |k: &str| c.get(k).and_then(Json::as_bool).unwrap_or(false);
-        let registers = Resolved::new(p.as_ref(), extra, offset, flag("allow_persistent_writes"))
-            .map_err(|e| format!("{at}: {e}"))?;
+        // A device with neither is there to be scanned (`plc_nodes.modbus_scan`): the node polls
+        // nothing from it until it has registers.
+        let registers = if p.is_none() && extra.is_empty() {
+            Resolved {
+                registers: Vec::new(),
+                offset: offset.unwrap_or(0),
+                max_block: 1,
+                max_gap: 0,
+                identify: None,
+            }
+        } else {
+            Resolved::new(p.as_ref(), extra, offset, flag("allow_persistent_writes"))
+                .map_err(|e| format!("{at}: {e}"))?
+        };
         let name = text("name")
             .map(str::to_string)
             .or_else(|| p.as_ref().and_then(|p| p.model.clone()))

@@ -163,6 +163,14 @@ enum Job {
         raw: u16,
         on: bool,
     },
+    /// A raw read for a register scan: any unit, any range, answered as numbers.
+    Raw {
+        id: u32,
+        unit: u8,
+        table: Table,
+        address: u16,
+        count: u16,
+    },
 }
 
 struct Device {
@@ -195,6 +203,8 @@ pub(crate) struct Step {
     pub logs: Vec<(bool, String)>,
     /// Entity → new state, for the program.
     pub entities: Vec<(String, Option<String>)>,
+    /// Answers to raw reads: `{id, ok, values}` or `{id, ok: false, error, exception?}`.
+    pub raw: Vec<Json>,
 }
 
 impl Bus {
@@ -313,6 +323,20 @@ impl Bus {
                 };
                 (d.cfg.unit, req)
             }
+            Job::Raw {
+                unit,
+                table,
+                address,
+                count,
+                ..
+            } => (
+                unit,
+                Request::Read {
+                    table,
+                    address,
+                    count,
+                },
+            ),
         })
     }
 
@@ -331,9 +355,6 @@ impl Bus {
         let Some((unit, req)) = self.request(job) else {
             return;
         };
-        let dev = match job {
-            Job::Read { dev, .. } | Job::Write { dev, .. } => dev,
-        };
         let result = if frame.is_empty() {
             Err(None)
         } else {
@@ -346,6 +367,14 @@ impl Bus {
                     }
                 })
                 .map_err(Some)
+        };
+        let dev = match job {
+            Job::Read { dev, .. } | Job::Write { dev, .. } => dev,
+            Job::Raw { id, .. } => {
+                step.raw.push(raw_answer(id, result));
+                self.pump(now_us, step);
+                return;
+            }
         };
         // Silence means the device is not there; anything else means it is.
         self.answered(
@@ -409,6 +438,7 @@ impl Bus {
                     self.queue.push_front(Job::Read { dev, block });
                 }
             }
+            (Job::Raw { .. }, _) => {}
             (Job::Write { dev, reg, .. }, Err(e)) => {
                 if let Some(d) = self.devices.get(dev) {
                     let key = d.regs.get(reg).map(|r| r.key.as_str()).unwrap_or("?");
@@ -451,6 +481,42 @@ impl Bus {
                 }
             }
         }
+    }
+
+    /// Read `count` registers (or bits) at `address` from any unit, for a register scan; the
+    /// answer comes back in [`Step::raw`] with `id`. It goes ahead of the polling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_raw(
+        &mut self,
+        id: u32,
+        unit: u8,
+        table: Table,
+        address: u16,
+        count: u16,
+        now_us: i64,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if !(1..=247).contains(&unit) {
+            return Err(format!("unit address {unit} is not 1–247"));
+        }
+        if count == 0 || count > table.max_read() {
+            return Err(format!(
+                "a read is 1–{} at a time, not {count}",
+                table.max_read()
+            ));
+        }
+        if u32::from(address) + u32::from(count) > 0x1_0000 {
+            return Err("the read runs past address 65535".into());
+        }
+        self.queue.push_front(Job::Raw {
+            id,
+            unit,
+            table,
+            address,
+            count,
+        });
+        self.pump(now_us, step);
+        Ok(())
     }
 
     /// Write a register: `value` is a select's raw value or a switch's `true`/`false`.
@@ -635,4 +701,22 @@ fn describe(b: &Block) -> String {
     };
     let last = u32::from(b.address) + u32::from(b.count) - 1;
     format!("{table} {}–{last}", b.address)
+}
+
+/// The answer to a raw read, as the node sends it.
+fn raw_answer(id: u32, result: Result<pdu::Response<'_>, Option<MbError>>) -> Json {
+    match result {
+        Ok(pdu::Response::Registers(w)) => {
+            json!({"id": id, "ok": true, "values": w.iter().collect::<Vec<u16>>()})
+        }
+        Ok(pdu::Response::Bits(b)) => {
+            json!({"id": id, "ok": true, "values": b.iter().map(u16::from).collect::<Vec<u16>>()})
+        }
+        Ok(pdu::Response::Written) => json!({"id": id, "ok": false, "error": "not a read"}),
+        Err(None) => json!({"id": id, "ok": false, "error": "no answer"}),
+        Err(Some(MbError::Exception(x))) => {
+            json!({"id": id, "ok": false, "error": x.describe(), "exception": x.0})
+        }
+        Err(Some(e)) => json!({"id": id, "ok": false, "error": e.to_string()}),
+    }
 }

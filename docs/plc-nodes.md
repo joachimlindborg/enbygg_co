@@ -185,6 +185,41 @@ answers, swapping A and B is the first thing to try: makers disagree on the name
 switch next to the connector adds 120 Ω termination: turn it on when the StamPLC is at one end
 of a long cable; on a short cable to one device it usually works either way.
 
+The Waveshare ESP32-S3-Relay-1CH has the same port on its A+ and B- terminals
+(firmware/plc-node/README.md).
+
+### Find a device's registers: scan
+
+For a device without a profile, or to check that an older model uses its profile's registers,
+scan it. A scan only reads. Set the device up without a profile; the node polls nothing from it
+until it has registers:
+
+```toml
+[[plc_nodes.modbus]]
+node = "StamPLC"
+name = "Ventilation"
+unit = 1                 # baud, parity and stop_bits as for any device on this bus
+```
+
+Then call `plc_nodes.modbus_scan` (Developer tools → Actions, or the API) with
+`device: Ventilation`, and optionally `table` (`holding`, the default, `input`, `coil` or
+`discrete`), `first` and `last` (0–1999 by default) and `unit` (another address on the same bus).
+
+- The node reads the range 50 registers at a time. Where the device refuses a read, it tries
+  pieces of 8 and then single registers, so a range with gaps costs about one read per missing
+  register. At 9600 baud, 2000 registers take from a few seconds to a minute or two.
+- The answer lists every register that answered, as unsigned, signed and hex: whether 215 means
+  21.5 °C or 215 rpm is for you to tell.
+- **Scan, change one thing on the device (the fan level, a setpoint), scan again**: the second
+  answer has `changed`, the registers that differ. That is usually how you find which register is
+  which.
+- A unit that does not answer stops the scan after three reads, with the usual advice (wiring,
+  address, speed). One scan runs at a time per bus; the polling of other devices goes on around
+  it.
+
+Turn what you find into `register` entries next to the device (or into a profile for your model);
+the TCP plugin (`plugins/modbus`) cannot scan yet.
+
 ## Real hardware
 
 The firmware is in [`firmware/plc-node`](../firmware/plc-node/README.md): Rust on ESP-IDF, for
