@@ -49,6 +49,7 @@ fn config(key: Option<&[u8]>) -> NodeConfig {
         ],
         key: key.map(<[u8]>::to_vec),
         bus: Some("RS-485 on GPIO 0/39/46".into()),
+        ..NodeConfig::default()
     }
 }
 

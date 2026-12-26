@@ -106,6 +106,8 @@ async fn deploy_run_stop_and_calls_over_a_real_broker() {
             broker: cfg("enbygg"),
             storage: storage.clone(),
             modbus: vec![],
+            firmware_dir: dir.path().join("firmware"),
+            firmware_port: 0,
         },
     )
     .unwrap();
@@ -124,6 +126,7 @@ async fn deploy_run_stop_and_calls_over_a_real_broker() {
         ],
         key: Some(key.to_vec()),
         bus: None,
+        ..NodeConfig::default()
     };
     let pins = drive::spawn(
         cfg(ID),
@@ -324,6 +327,7 @@ async fn deploy_run_stop_and_calls_over_a_real_broker() {
         ],
         key: Some(node_key(&master_key(&storage).unwrap(), garage).to_vec()),
         bus: None,
+        ..NodeConfig::default()
     };
     let _pins = drive::spawn(
         cfg(garage),
@@ -452,6 +456,8 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
             broker: cfg("enbygg"),
             storage: storage.clone(),
             modbus: devices,
+            firmware_dir: dir.path().join("firmware"),
+            firmware_port: 0,
         },
     )
     .unwrap();
@@ -472,6 +478,7 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         io: vec![],
         key: Some(node_key(&master_key(&storage).unwrap(), ID).to_vec()),
         bus: Some("PWR-485".into()),
+        ..NodeConfig::default()
     };
     let _pins = drive::spawn_with_bus(cfg(ID), node, Stored::default(), vec![], fx_tx, Some(bus));
 
@@ -597,4 +604,191 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
             .contains("check the wiring"),
         "{silent}"
     );
+}
+
+/// The start of an ESP-IDF app image with this version.
+fn app_image(version: &str, len: usize) -> Vec<u8> {
+    let mut img: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+    img[0] = 0xE9;
+    img[32..36].copy_from_slice(&0xABCD_5432u32.to_le_bytes());
+    img[48..80].fill(0);
+    img[48..48 + version.len()].copy_from_slice(version.as_bytes());
+    img
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn firmware_updates_settings_and_restarts_over_a_real_broker() {
+    let broker = enbygg_mqtt_broker::Broker::start(enbygg_mqtt_broker::Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let port = broker.local_addr().port();
+    let firmware_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("enbygg.plc_nodes");
+    let fw_dir = dir.path().join("firmware");
+    std::fs::create_dir_all(&fw_dir).unwrap();
+    let image = app_image("0.3.0", 200_000);
+    std::fs::write(fw_dir.join("waveshare-esp32s3-relay-1ch.bin"), &image).unwrap();
+    let hass = Hass::new(CoreConfig::default());
+    let cfg = |id: &str| BrokerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: None,
+        client_id: id.into(),
+    };
+    crate::start(
+        &hass,
+        PlcNodesConfig {
+            broker: cfg("enbygg"),
+            storage: storage.clone(),
+            modbus: vec![],
+            firmware_dir: fw_dir.clone(),
+            firmware_port,
+        },
+    )
+    .unwrap();
+    let key = node_key(&master_key(&storage).unwrap(), ID);
+    let (fx_tx, mut fx_rx) = mpsc::unbounded_channel();
+    let node = NodeConfig {
+        id: ID.into(),
+        name: "Relay-1CH".into(),
+        board: "waveshare-esp32s3-relay-1ch".into(),
+        firmware: "0.2.0".into(),
+        key: Some(key.to_vec()),
+        reset_reason: Some("power on".into()),
+        slot: Some("ota_0".into()),
+        update_room: Some(3 * 1024 * 1024),
+        ..NodeConfig::default()
+    };
+    let _pins = drive::spawn(cfg(ID), node, Stored::default(), vec![], fx_tx);
+    let effects = Arc::new(Mutex::new(Vec::<Effect>::new()));
+    let fx = effects.clone();
+    tokio::spawn(async move {
+        while let Some(e) = fx_rx.recv().await {
+            fx.lock().push(e);
+        }
+    });
+    until("the node", || {
+        state(&hass, "sensor.relay_1ch_plc").filter(|s| s == "no_program")
+    })
+    .await;
+    let attr = |k: &str| {
+        hass.states()
+            .get("sensor.relay_1ch_plc")
+            .and_then(|s| s.attributes.get(k).cloned())
+            .unwrap_or(Json::Null)
+    };
+    until("the reset reason", || {
+        (attr("reset_reason") == "power on").then_some(())
+    })
+    .await;
+    assert_eq!(attr("slot"), "ota_0");
+
+    // An update: the image's version, fetched over HTTP, checked against the signed hash.
+    let r = call(
+        &hass,
+        "plc_nodes",
+        "update_firmware",
+        json!({"node": "Relay-1CH"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r["version"], "0.3.0");
+    assert_eq!(r["size"], 200_000);
+    let fetched = until("the update fetched", || {
+        effects.lock().iter().find_map(|e| match e {
+            Effect::Updated(b) => Some(b.clone()),
+            _ => None,
+        })
+    })
+    .await;
+    assert_eq!(fetched, image);
+    until("the restart into it", || {
+        effects.lock().iter().find_map(|e| match e {
+            Effect::Reboot(why) if why.contains("0.3.0") => Some(()),
+            _ => None,
+        })
+    })
+    .await;
+    until("the update's state", || {
+        (attr("update")["state"] == "restarting").then_some(())
+    })
+    .await;
+
+    // A file that changed after it was offered is refused by its hash: only offered images,
+    // whole, are served.
+    let mut stale = image.clone();
+    stale[1000] ^= 1;
+    let sha = enbygg_plc_node::protocol::sha256_hex(&stale);
+    let resp = reqwest_free_get(firmware_port, &format!("/firmware/{sha}.bin")).await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+    let resp = reqwest_free_get(firmware_port, "/firmware/../../enbygg.toml").await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+
+    // Settings: the password reaches the node, hidden on the way.
+    call(
+        &hass,
+        "plc_nodes",
+        "settings",
+        json!({"node": "Relay-1CH", "wifi_ssid": "joxehome", "wifi_pass": "secret pw", "mqtt_port": 1884}),
+    )
+    .await
+    .unwrap();
+    let tried = until("the settings", || {
+        effects.lock().iter().find_map(|e| match e {
+            Effect::TrySettings(v) => Some(v.clone()),
+            _ => None,
+        })
+    })
+    .await;
+    assert_eq!(tried["wifi_pass"], "secret pw");
+    assert_eq!(tried["mqtt_port"], "1884");
+    let e = call(
+        &hass,
+        "plc_nodes",
+        "settings",
+        json!({"node": "Relay-1CH", "key": "00"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("cannot be changed remotely"), "{e}");
+
+    // And a restart.
+    call(
+        &hass,
+        "plc_nodes",
+        "command",
+        json!({"node": "Relay-1CH", "cmd": "reboot"}),
+    )
+    .await
+    .unwrap();
+    until("the restart", || {
+        effects.lock().iter().find_map(|e| {
+            matches!(e, Effect::Reboot(why) if why == "asked by enbygg").then_some(())
+        })
+    })
+    .await;
+}
+
+/// A plain HTTP GET, the head of the answer as text.
+async fn reqwest_free_get(port: u16, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    String::from_utf8_lossy(&out[..out.len().min(200)]).to_string()
 }

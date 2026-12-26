@@ -91,6 +91,7 @@ fn config(bus: bool) -> NodeConfig {
         io: vec![],
         key: Some(KEY.to_vec()),
         bus: bus.then(|| "PWR-485".into()),
+        ..NodeConfig::default()
     }
 }
 

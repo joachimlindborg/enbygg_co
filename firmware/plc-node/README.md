@@ -81,6 +81,41 @@ On the StamPLC, flash and use the console through its USB-C port. Its build puts
 there (`sdkconfig.stamplc`): the usual console pins, GPIO 43 and 44, are its CAN receiver and
 buzzer. Built without it, the StamPLC firmware refuses to compile.
 
+## Updates over Wi-Fi (Relay-1CH)
+
+The Relay-1CH build (`sdkconfig.relay1ch`) uses `partitions-ota.csv`: two 3 MB app slots and
+`otadata`, with `nvs` at 0x9000 (0x6000) as in every earlier layout, so the settings survive. Its
+bootloader rolls back a new firmware that is not confirmed. After one USB flash in this layout,
+updates, network settings and restarts come from enbygg (docs/plc-nodes.md, "Look after a node
+from here"):
+
+- An update is fetched over HTTP from the broker's host into the other slot, with its SHA-256
+  checked against the signed command before it becomes the boot slot (`src/ota.rs`).
+- The new firmware starts on trial: it is kept once it reaches the broker, and rolled back after
+  five minutes if it does not, or by the bootloader if it crashes first.
+- New Wi-Fi or broker settings are kept apart (`enbygg_try` in NVS) and used at the next start;
+  they replace the old ones once they reach the broker, and are dropped after two minutes or a
+  second start without it.
+- The node reports its Wi-Fi signal, why it last started, its firmware and slot, and its last
+  warnings in its status.
+
+**The first flash into this layout** writes four files, never one merged image at 0x0 (that
+would wipe `nvs`, and with it Wi-Fi, broker and key):
+
+| Offset | File | What |
+|---|---|---|
+| 0x0 | `bootloader.bin` | `target/xtensa-esp32s3-espidf/release/bootloader.bin`, with rollback |
+| 0x8000 | `partition-table.bin` | `espflash partition-table --to-binary -o partition-table.bin partitions-ota.csv` |
+| 0xf000 | `otadata.bin` | 0x2000 bytes of 0xFF: boot `ota_0` |
+| 0x20000 | `app.bin` | `espflash save-image --chip esp32s3 --flash-size 16mb --partition-table partitions-ota.csv target/…/enbygg-plc-node app.bin` |
+
+```sh
+esptool --chip esp32s3 --port /dev/cu.usbmodem* write-flash \
+  0x0 bootloader.bin 0x8000 partition-table.bin 0xf000 otadata.bin 0x20000 app.bin
+```
+
+Later updates need only `app.bin`, through enbygg.
+
 ## Settings
 
 Over the serial console (the monitor above), one per line:

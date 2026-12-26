@@ -2,7 +2,12 @@
 //! `enbygg`), set over the serial console (`set wifi_ssid Home`), with defaults from the build
 //! (`ENBYGG_WIFI_SSID=… cargo build`), which suit a test board or the emulator.
 
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
+use std::collections::BTreeMap;
+
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+
+/// Where settings sent by enbygg wait (`settings` command) until they reach the broker.
+const TRY_NS: &str = "enbygg_try";
 
 /// Every setting: its NVS key, the build-time default, and whether it is secret.
 pub const KEYS: &[(&str, Option<&str>, bool)] = &[
@@ -69,7 +74,103 @@ pub fn set(nvs: &mut EspNvs<NvsDefault>, key: &str, value: &str) -> Result<(), S
     nvs.set_str(key, value).map_err(|e| e.to_string())
 }
 
+/// Settings enbygg sent, on trial: they are used instead of the saved ones until they reach the
+/// broker (then [`commit_trial`] saves them), and dropped if they do not.
+pub struct TrialSettings {
+    pub values: BTreeMap<String, String>,
+}
+
+/// Keep `values` aside and mark them for the next start.
+pub fn begin_trial(
+    partition: &EspDefaultNvsPartition,
+    values: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let e = |e: esp_idf_svc::sys::EspError| e.to_string();
+    let t = EspNvs::new(partition.clone(), TRY_NS, true).map_err(e)?;
+    for (k, _, _) in KEYS {
+        let _ = t.remove(k);
+    }
+    for (k, v) in values {
+        if !KEYS.iter().any(|(name, _, _)| name == k) {
+            return Err(format!("no setting `{k}`"));
+        }
+        t.set_str(k, v).map_err(e)?;
+    }
+    t.set_u8("boots", 0).map_err(e)?;
+    t.set_u8("active", 1).map_err(e)
+}
+
+/// At start: the settings on trial, if any. Each start on trial counts; a second start that
+/// never reached the broker drops them, and the saved settings are used again.
+pub fn trial(partition: &EspDefaultNvsPartition) -> (Option<TrialSettings>, Option<String>) {
+    let Ok(t) = EspNvs::new(partition.clone(), TRY_NS, true) else {
+        return (None, None);
+    };
+    if t.get_u8("active").ok().flatten() != Some(1) {
+        return (None, None);
+    }
+    let boots = t.get_u8("boots").ok().flatten().unwrap_or(0);
+    if boots >= 1 {
+        drop_trial(partition);
+        return (
+            None,
+            Some("the new network settings did not reach the broker: back to the old ones".into()),
+        );
+    }
+    let _ = t.set_u8("boots", boots + 1);
+    let mut values = BTreeMap::new();
+    let mut buf = [0u8; 160];
+    for (k, _, _) in KEYS {
+        if let Ok(Some(v)) = t.get_str(k, &mut buf) {
+            values.insert(k.to_string(), v.to_string());
+        }
+    }
+    (Some(TrialSettings { values }), None)
+}
+
+/// The settings on trial reached the broker: save them as the node's settings.
+pub fn commit_trial(
+    partition: &EspDefaultNvsPartition,
+    nvs: &mut EspNvs<NvsDefault>,
+    trial: &TrialSettings,
+) -> Result<(), String> {
+    for (k, v) in &trial.values {
+        set(nvs, k, v)?;
+    }
+    drop_trial(partition);
+    Ok(())
+}
+
+pub fn drop_trial(partition: &EspDefaultNvsPartition) {
+    if let Ok(t) = EspNvs::new(partition.clone(), TRY_NS, true) {
+        let _ = t.set_u8("active", 0);
+        for (k, _, _) in KEYS {
+            let _ = t.remove(k);
+        }
+    }
+}
+
 impl Settings {
+    /// The saved settings, with `trial`'s on top.
+    pub fn load_with(nvs: &EspNvs<NvsDefault>, id: &str, trial: Option<&TrialSettings>) -> Self {
+        let mut s = Self::load(nvs, id);
+        let Some(t) = trial else {
+            return s;
+        };
+        for (k, v) in &t.values {
+            match k.as_str() {
+                "wifi_ssid" => s.wifi_ssid = v.clone(),
+                "wifi_pass" => s.wifi_pass = v.clone(),
+                "mqtt_host" => s.mqtt_host = v.clone(),
+                "mqtt_port" => s.mqtt_port = v.parse().unwrap_or(s.mqtt_port),
+                "mqtt_user" => s.mqtt_user = Some(v.clone()).filter(|v| !v.is_empty()),
+                "mqtt_pass" => s.mqtt_pass = Some(v.clone()).filter(|v| !v.is_empty()),
+                _ => {}
+            }
+        }
+        s
+    }
+
     pub fn load(nvs: &EspNvs<NvsDefault>, id: &str) -> Self {
         let offset: i64 = get(nvs, "utc_offset")
             .and_then(|v| v.parse().ok())
