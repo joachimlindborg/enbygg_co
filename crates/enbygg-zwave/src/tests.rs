@@ -382,3 +382,63 @@ fn commands_are_built() {
     assert_eq!(cc::lifeline(1, true), [0x8E, 0x01, 0x01, 0x00, 0x01, 0x00]);
     assert_eq!(cc::supervision_report(0x45), [0x6C, 0x02, 0x05, 0xFF, 0x00]);
 }
+
+#[test]
+fn adding_and_removing_nodes_is_read() {
+    assert_eq!(api::pairing(api::pairing::START, 7), [0xC1, 7]);
+    assert_eq!(
+        api::parse_request(func::ADD_NODE_TO_NETWORK, &[7, 0x01, 0x00, 0x00]),
+        Unsolicited::Pairing {
+            adding: true,
+            step: api::Step::Ready,
+            node: 0,
+            generic: 0,
+            specific: 0,
+            ccs: vec![],
+        }
+    );
+    // Adding node 9, a binary switch, with its command classes.
+    assert_eq!(
+        api::parse_request(
+            func::ADD_NODE_TO_NETWORK,
+            &[7, 0x03, 9, 6, 0x04, 0x10, 0x01, 0x25, 0x72, 0x86]
+        ),
+        Unsolicited::Pairing {
+            adding: true,
+            step: api::Step::Busy { controller: false },
+            node: 9,
+            generic: 0x10,
+            specific: 0x01,
+            ccs: vec![0x25, 0x72, 0x86],
+        }
+    );
+    assert!(matches!(
+        api::parse_request(func::REMOVE_NODE_FROM_NETWORK, &[8, 0x06, 5, 0]),
+        Unsolicited::Pairing {
+            adding: false,
+            step: api::Step::Done,
+            node: 5,
+            ..
+        }
+    ));
+    assert!(matches!(
+        api::parse_request(func::ADD_NODE_TO_NETWORK, &[7]),
+        Unsolicited::Other { .. }
+    ));
+}
+
+#[test]
+fn wake_up_intervals_are_read_and_set() {
+    assert_eq!(
+        cc::parse(&[0x84, 0x06, 0x00, 0x0E, 0x10, 0x01]),
+        Some(Report::WakeUpInterval {
+            seconds: 3600,
+            node: 1
+        })
+    );
+    assert_eq!(
+        cc::wake_up_interval_set(3600, 1),
+        [0x84, 0x04, 0x00, 0x0E, 0x10, 0x01]
+    );
+    assert_eq!(cc::wake_up_interval_get(), [0x84, 0x05]);
+}

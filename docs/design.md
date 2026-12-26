@@ -199,7 +199,9 @@ integrations, in four layers:
      for a BeagleBone-sized box. Z-Wave devices describe themselves (command classes in the node
      information frame), so a Rust implementation of the stick's Serial API and the common
      command classes (`enbygg-zwave`, no I/O) is enough for switches, dimmers, meters and
-     sensors. Security (S0, S2), inclusion and configuration come later.
+     sensors. Devices are added and removed from enbygg through a select entity on the stick
+     (off, add a device, remove a device), without security. Security (S0, S2) and
+     configuration come later.
 3. **Devices described as config, not code**: Modbus profiles (done, below): "these registers,
    this scaling, these names", shareable as files. Next: the same for HTTP JSON and MQTT topics.
 4. **Plugins with code** for vendor APIs, cloud services and anything needing logic.

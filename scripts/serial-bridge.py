@@ -54,7 +54,7 @@ def main():
 
     try:
         fd = open_port(args.device, args.baud)
-    except OSError as e:
+    except (OSError, termios.error) as e:
         sys.exit(f"cannot open {args.device}: {e}")
     server = socket.create_server((args.bind, args.port), reuse_port=False)
     server.setblocking(False)

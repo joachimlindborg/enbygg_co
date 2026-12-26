@@ -10,9 +10,58 @@ pub mod func {
     pub const MEMORY_GET_ID: u8 = 0x20;
     pub const GET_NODE_PROTOCOL_INFO: u8 = 0x41;
     pub const APPLICATION_UPDATE: u8 = 0x49;
+    pub const ADD_NODE_TO_NETWORK: u8 = 0x4A;
+    pub const REMOVE_NODE_FROM_NETWORK: u8 = 0x4B;
     pub const REQUEST_NODE_INFO: u8 = 0x60;
     /// The bridge controller library's variant of [`APPLICATION_COMMAND_HANDLER`].
     pub const BRIDGE_APPLICATION_COMMAND_HANDLER: u8 = 0xA8;
+}
+
+/// Adding and removing nodes: the stick listens for a device whose inclusion (or exclusion) button
+/// is pressed, and reports each step as a request with the same function.
+pub mod pairing {
+    /// Any kind of node, at full power, found through the whole network.
+    pub const START: u8 = 0x01 | 0x80 | 0x40;
+    pub const STOP: u8 = 0x05;
+}
+
+/// AddNodeToNetwork or RemoveNodeFromNetwork: `mode`, then the callback ID its steps carry (0 for
+/// none, as for the last stop).
+pub fn pairing(mode: u8, callback: u8) -> Vec<u8> {
+    vec![mode, callback]
+}
+
+/// A step of adding or removing a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The stick is listening.
+    Ready,
+    /// A device pressed its button.
+    Found,
+    /// The stick is adding (or removing) this node; a controller if `controller`.
+    Busy {
+        controller: bool,
+    },
+    /// Added at the protocol level: the stick waits to be stopped.
+    ProtocolDone,
+    Done,
+    Failed,
+    Other(u8),
+}
+
+impl Step {
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            0x01 => Self::Ready,
+            0x02 => Self::Found,
+            0x03 => Self::Busy { controller: false },
+            0x04 => Self::Busy { controller: true },
+            0x05 => Self::ProtocolDone,
+            0x06 => Self::Done,
+            0x07 => Self::Failed,
+            other => Self::Other(other),
+        }
+    }
 }
 
 /// Transmit options for SendData: ask for an ACK from the node, let the stick find a route, and
@@ -155,6 +204,16 @@ pub enum Unsolicited {
     NodeInfoFailed,
     /// The result of a SendData.
     Transmitted { callback: u8, status: TxStatus },
+    /// A step of adding (`adding`) or removing a node. `node` is 0 where the step names none; a
+    /// node being added also brings its node information.
+    Pairing {
+        adding: bool,
+        step: Step,
+        node: u8,
+        generic: u8,
+        specific: u8,
+        ccs: Vec<u8>,
+    },
     /// Anything else: function and payload.
     Other { func: u8, payload: Vec<u8> },
 }
@@ -194,6 +253,28 @@ pub fn parse_request(func: u8, p: &[u8]) -> Unsolicited {
             Some(0x81) => Unsolicited::NodeInfoFailed,
             _ => other(),
         },
+        func::ADD_NODE_TO_NETWORK | func::REMOVE_NODE_FROM_NETWORK => {
+            // Callback, status, node, length, basic, generic, specific, command classes.
+            let Some(&status) = p.get(1) else {
+                return other();
+            };
+            let len = p.get(3).map_or(0, |l| usize::from(*l));
+            let info = p.get(4..4 + len).unwrap_or(&[]);
+            Unsolicited::Pairing {
+                adding: func == func::ADD_NODE_TO_NETWORK,
+                step: Step::from_byte(status),
+                node: p.get(2).copied().unwrap_or(0),
+                generic: info.get(1).copied().unwrap_or(0),
+                specific: info.get(2).copied().unwrap_or(0),
+                ccs: info
+                    .get(3..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .copied()
+                    .take_while(|c| *c != 0xEF)
+                    .collect(),
+            }
+        }
         func::SEND_DATA => match (p.first(), p.get(1)) {
             (Some(&callback), Some(&status)) => Unsolicited::Transmitted {
                 callback,
