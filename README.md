@@ -312,9 +312,23 @@ quick.
   sensors (temperature, humidity, illuminance, CO₂, …), batteries and binary sensors (motion,
   door, water leak, smoke, tamper, from Sensor Binary or Notification). A device that stops
   answering is unavailable until it answers again.
-- **Not yet:** including and excluding devices (use the stick's button or other software, then
-  restart enbygg), security (S0 and S2: devices included securely are not read), configuration
+- **Not yet:** security (S0 and S2: devices added securely are not read), configuration
   parameters, thermostats, covers and locks.
+
+**Adding a device.** The stick has a control in enbygg, **Z-Wave pairing** (`select.z_wave_pairing`,
+on the Z-Wave stick's device): pick **add a device**, then press the new device's pairing button
+(often once, or three times quickly: see its manual). The stick listens for 60 s; the log says
+when it is ready, and which node the device became. The device is read at once, battery devices
+too (they stay awake a while after being added), and its entities appear; the control returns to
+**off** by itself. While the stick listens, commands to other devices wait.
+
+**Removing a device** works the same way with **remove a device**: its entities go too. A device
+that was in another network has to be removed before it can be added here; removing works for
+any network's devices, so pick **remove a device**, press the device's button, then add it.
+
+Devices are added without security (S0/S2), which is what enbygg reads. The stick's own button
+also works, with the stick out of the USB port (the Aeotec Z-Stick has a battery for this):
+restart enbygg after adding a device that way.
 
 To run enbygg where it cannot open the stick itself, such as in Docker on a Mac,
 `scripts/serial-bridge.py /dev/cu.usbmodem…` serves it on port 4001: set `host =

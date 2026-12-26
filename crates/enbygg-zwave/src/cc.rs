@@ -77,6 +77,11 @@ pub enum Report {
     },
     /// A sleeping device woke up: send what is waiting, then No More Information.
     WakeUp,
+    /// How often it wakes up, and which node it tells.
+    WakeUpInterval {
+        seconds: u32,
+        node: u8,
+    },
     ManufacturerSpecific {
         manufacturer: u16,
         product_type: u16,
@@ -272,6 +277,13 @@ pub fn parse(cmd: &[u8]) -> Option<Report> {
             Report::Notification { kind, event, param }
         }
         (id::WAKE_UP, 0x07) => Report::WakeUp,
+        (id::WAKE_UP, 0x06) => match data {
+            [a, b, c, node, ..] => Report::WakeUpInterval {
+                seconds: u32::from_be_bytes([0, *a, *b, *c]),
+                node: *node,
+            },
+            _ => return None,
+        },
         (id::MANUFACTURER_SPECIFIC, 0x05) => {
             let word = |i: usize| Some(u16::from_be_bytes([byte(i)?, byte(i + 1)?]));
             Report::ManufacturerSpecific {
@@ -421,6 +433,16 @@ pub fn lifeline(controller: u8, multi_channel: bool) -> Vec<u8> {
     } else {
         vec![id::ASSOCIATION, 0x01, 0x01, controller]
     }
+}
+
+pub fn wake_up_interval_get() -> Vec<u8> {
+    vec![id::WAKE_UP, 0x05]
+}
+
+/// Wake up every `seconds` (24 bits) and tell `node`.
+pub fn wake_up_interval_set(seconds: u32, node: u8) -> Vec<u8> {
+    let [_, a, b, c] = seconds.min(0xFF_FFFF).to_be_bytes();
+    vec![id::WAKE_UP, 0x04, a, b, c, node]
 }
 
 pub fn wake_up_no_more_information() -> Vec<u8> {

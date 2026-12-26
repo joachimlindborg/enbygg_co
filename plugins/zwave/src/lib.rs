@@ -21,8 +21,12 @@
 //! water), batteries and binary sensors (motion, door, water, smoke, tamper). A node that stops
 //! answering is unavailable until it answers again.
 //!
-//! Not yet: including and excluding devices (use the stick's button, or other software, for
-//! now), security (S0, S2: devices included securely are not readable), configuration
+//! Devices are added and removed with the stick's "Z-Wave pairing" select: "add a device" or
+//! "remove a device" listens for 60 s for a device's pairing button. While it listens, nothing
+//! else is sent. An added device is read at once, a sleeping one too (it stays awake a while
+//! after), and its wake-ups are sent to the stick.
+//!
+//! Not yet: security (S0, S2: devices included securely are not readable), configuration
 //! parameters, thermostats, covers and locks.
 //!
 //! The link to the stick: one request at a time; each frame is acknowledged; a NAK, a CAN (the
@@ -33,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use enbygg_plugin::entity::{self, Command, DeviceDesc, EntityDesc, EntityState, StateClass};
 use enbygg_plugin::{Ctx, Event, Manifest, NetError, Plugin, config_str};
-use enbygg_zwave::api::{self, TxStatus, Unsolicited, func};
+use enbygg_zwave::api::{self, Step, TxStatus, Unsolicited, func};
 use enbygg_zwave::cc::{self, Report, id};
 use enbygg_zwave::frame::{self, Frame, Kind, Parsed, Parser};
 use serde_json::{Value, json};
@@ -43,6 +47,14 @@ const T_ACK: u32 = 1;
 const T_REPLY: u32 = 2;
 const T_RECONNECT: u32 = 3;
 const T_RETRY: u32 = 4;
+const T_PAIRING: u32 = 5;
+/// How long the stick listens for a device to add or remove.
+const PAIRING_MS: u64 = 60_000;
+/// The entity that adds and removes devices, and its options.
+const PAIRING: &str = "pairing";
+const OFF: &str = "off";
+const ADD: &str = "add a device";
+const REMOVE: &str = "remove a device";
 const ACK_MS: u64 = 1_600;
 const RESPONSE_MS: u64 = 10_000;
 /// SendData to a node that is gone: the stick tries routes for a while before it gives up.
@@ -71,6 +83,13 @@ enum Job {
         node: u8,
         cmd: Vec<u8>,
     },
+    /// AddNodeToNetwork (`adding`) or RemoveNodeFromNetwork, in `mode`; its steps carry a
+    /// callback ID if `callback`. The stick does not answer it, only reports the steps.
+    Pairing {
+        adding: bool,
+        mode: u8,
+        callback: bool,
+    },
 }
 
 impl Job {
@@ -82,6 +101,8 @@ impl Job {
             Job::ProtocolInfo(_) => func::GET_NODE_PROTOCOL_INFO,
             Job::NodeInfo(_) => func::REQUEST_NODE_INFO,
             Job::Send { .. } => func::SEND_DATA,
+            Job::Pairing { adding: true, .. } => func::ADD_NODE_TO_NETWORK,
+            Job::Pairing { adding: false, .. } => func::REMOVE_NODE_FROM_NETWORK,
         }
     }
 }
@@ -178,6 +199,13 @@ pub struct Zwave {
     lost: bool,
     /// The saved node data, until the home ID confirms it is this network's.
     cached: Option<Value>,
+    /// The stick is adding (`Some(true)`) or removing a device.
+    pairing: Option<bool>,
+    /// The node being added or removed, once the stick names it.
+    pairing_node: u8,
+    /// Nodes just added, with the node information that came with them: they are read at once,
+    /// awake or not.
+    fresh: BTreeMap<u8, (u8, u8, Vec<u8>)>,
 }
 
 impl Plugin for Zwave {
@@ -186,7 +214,7 @@ impl Plugin for Zwave {
             .description("Z-Wave devices through a Z-Wave USB stick, without Z-Wave JS")
             .serial("{serial}")
             .network("{host}:{port=4001}")
-            .domains(&["switch", "light", "sensor", "binary_sensor"])
+            .domains(&["switch", "light", "sensor", "binary_sensor", "select"])
             .config(
                 "serial",
                 false,
@@ -213,6 +241,12 @@ impl Plugin for Zwave {
             Event::Timer { id: T_ACK } => self.no_ack(ctx),
             Event::Timer { id: T_RETRY } => self.resend(ctx),
             Event::Timer { id: T_REPLY } => self.no_reply(ctx),
+            Event::Timer { id: T_PAIRING } => {
+                if self.pairing.is_some() {
+                    ctx.info("Z-Wave: no device was found; stopped listening");
+                    self.stop_pairing(ctx);
+                }
+            }
             Event::Command { entity, command } => self.command(&entity, &command, ctx),
             _ => {}
         }
@@ -289,6 +323,8 @@ impl Zwave {
         ctx.cancel_timer(T_ACK);
         ctx.cancel_timer(T_REPLY);
         ctx.cancel_timer(T_RETRY);
+        ctx.cancel_timer(T_PAIRING);
+        self.pairing = None;
         if !self.lost {
             self.lost = true;
             let why = error.map_or_else(|| "it closed".to_string(), |e| e.message);
@@ -308,11 +344,28 @@ impl Zwave {
         if self.link != Link::Up || self.in_flight.is_some() {
             return;
         }
-        let Some(job) = self.queue.pop_front() else {
+        // While the stick listens for a device it only takes the steps of that.
+        let next = if self.pairing.is_some() {
+            self.queue
+                .iter()
+                .position(|j| matches!(j, Job::Pairing { .. }))
+        } else {
+            (!self.queue.is_empty()).then_some(0)
+        };
+        let Some(job) = next.and_then(|i| self.queue.remove(i)) else {
             return;
         };
         let payload = match &job {
             Job::ProtocolInfo(n) | Job::NodeInfo(n) => vec![*n],
+            Job::Pairing { mode, callback, .. } => {
+                let id = if *callback {
+                    self.callback = self.callback.wrapping_add(1).max(1);
+                    self.callback
+                } else {
+                    0
+                };
+                api::pairing(*mode, id)
+            }
             Job::Send { node, cmd } => {
                 self.callback = self.callback.wrapping_add(1).max(1);
                 api::send_data(*node, cmd, self.callback)
@@ -415,6 +468,11 @@ impl Zwave {
         };
         if f.stage == Stage::Ack {
             ctx.cancel_timer(T_ACK);
+            if matches!(f.job, Job::Pairing { .. }) {
+                // No response: its steps come as requests.
+                self.done(ctx);
+                return;
+            }
             f.stage = Stage::Response;
             ctx.timer(T_REPLY, RESPONSE_MS);
         }
@@ -470,6 +528,8 @@ impl Zwave {
                     self.protocol_info(*node, info, ctx);
                 }
             }
+            // Never answered with a response: done at its ACK.
+            Job::Pairing { .. } => {}
         }
         self.done(ctx);
     }
@@ -520,6 +580,14 @@ impl Zwave {
                     self.done(ctx);
                 }
             }
+            Unsolicited::Pairing {
+                adding,
+                step,
+                node,
+                generic,
+                specific,
+                ccs,
+            } => self.pairing_step(adding, step, node, (generic, specific, ccs), ctx),
             Unsolicited::Other { .. } => {}
         }
     }
@@ -552,6 +620,14 @@ impl Zwave {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        if self.added.insert(PAIRING.into()) {
+            ctx.add_entity(
+                entity::select(PAIRING, "Z-Wave pairing", &[OFF, ADD, REMOVE])
+                    .icon("mdi:z-wave")
+                    .device(self.stick()),
+            );
+        }
+        ctx.set_text(PAIRING, Some(OFF.into()));
         // Nodes gone from the network are forgotten.
         self.nodes.retain(|id, _| others.contains(id));
         for n in others {
@@ -570,6 +646,18 @@ impl Zwave {
             n.specific = info.specific;
         }
         let (known, listening) = (n.known, n.listening);
+        if let Some((generic, specific, ccs)) = self.fresh.remove(&node) {
+            // Just added: a sleeping device stays awake a while after, so it is read now.
+            if let Some(n) = self.nodes.get_mut(&node) {
+                n.awake = !listening;
+            }
+            if ccs.is_empty() {
+                self.queue.push_back(Job::NodeInfo(node));
+            } else {
+                self.node_info(node, generic, specific, ccs, ctx);
+            }
+            return;
+        }
         if known {
             if listening {
                 self.query(node, ctx);
@@ -645,6 +733,10 @@ impl Zwave {
         }
         if n.has(id::MULTI_CHANNEL) && n.endpoints.is_none() {
             cmds.push(cc::end_point_get());
+        }
+        // A sleeping device tells one node when it wakes up: that must be us.
+        if !n.listening && n.has(id::WAKE_UP) {
+            cmds.push(cc::wake_up_interval_get());
         }
         for c in cmds {
             self.send(node, 0, c, ctx);
@@ -891,6 +983,13 @@ impl Zwave {
                 }
             }
             Report::WakeUp => self.woke_up(node, ctx),
+            Report::WakeUpInterval { seconds, node: to } => {
+                if to != self.own {
+                    // At once, before it is told to sleep again.
+                    let cmd = cc::wake_up_interval_set(seconds, self.own);
+                    self.queue.push_front(Job::Send { node, cmd });
+                }
+            }
             Report::ManufacturerSpecific {
                 manufacturer,
                 product_type,
@@ -1026,6 +1125,21 @@ impl Zwave {
     // Commands from enbygg.
 
     fn command(&mut self, key: &str, command: &Command, ctx: &mut Ctx) {
+        if key == PAIRING {
+            if let Command::SelectOption { option } = command {
+                match option.as_str() {
+                    ADD => self.start_pairing(true, ctx),
+                    REMOVE => self.start_pairing(false, ctx),
+                    _ => {
+                        if self.pairing.is_some() {
+                            ctx.info("Z-Wave: stopped listening for a device");
+                            self.stop_pairing(ctx);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mut parts = key.splitn(3, '-');
         let (Some(node), Some(ep), Some(what)) = (
             parts.next().and_then(|n| n.parse::<u8>().ok()),
@@ -1061,6 +1175,148 @@ impl Zwave {
         // The device may not report by itself: ask.
         self.send(node, ep, get, ctx);
         self.pump(ctx);
+    }
+
+    // Adding and removing devices.
+
+    fn start_pairing(&mut self, adding: bool, ctx: &mut Ctx) {
+        if self.link != Link::Up {
+            ctx.warn("Z-Wave: the stick is not connected; cannot add or remove a device now");
+            ctx.set_text(PAIRING, Some(OFF.into()));
+            return;
+        }
+        if let Some(was) = self.pairing {
+            if was == adding {
+                return;
+            }
+            // From adding to removing, or back: stop the one first.
+            self.queue.push_front(Job::Pairing {
+                adding: was,
+                mode: api::pairing::STOP,
+                callback: false,
+            });
+        }
+        self.pairing = Some(adding);
+        self.pairing_node = 0;
+        self.queue.push_back(Job::Pairing {
+            adding,
+            mode: api::pairing::START,
+            callback: true,
+        });
+        ctx.timer(T_PAIRING, PAIRING_MS);
+        ctx.set_text(PAIRING, Some(if adding { ADD } else { REMOVE }.into()));
+        self.pump(ctx);
+    }
+
+    fn stop_pairing(&mut self, ctx: &mut Ctx) {
+        if let Some(adding) = self.pairing.take() {
+            self.queue.push_front(Job::Pairing {
+                adding,
+                mode: api::pairing::STOP,
+                callback: false,
+            });
+        }
+        ctx.cancel_timer(T_PAIRING);
+        ctx.set_text(PAIRING, Some(OFF.into()));
+        self.pump(ctx);
+    }
+
+    fn pairing_step(
+        &mut self,
+        adding: bool,
+        step: Step,
+        node: u8,
+        info: (u8, u8, Vec<u8>),
+        ctx: &mut Ctx,
+    ) {
+        if self.pairing != Some(adding) {
+            return;
+        }
+        let (what, verb) = if adding {
+            ("add", "added")
+        } else {
+            ("remove", "removed")
+        };
+        match step {
+            Step::Ready => ctx.info(format!(
+                "Z-Wave: ready to {what} a device for {} s: press its pairing button (often \
+                 once, or three times quickly; see its manual)",
+                PAIRING_MS / 1000
+            )),
+            Step::Found | Step::Busy { .. } => {
+                if node != 0 {
+                    self.pairing_node = node;
+                    if adding && !info.2.is_empty() {
+                        self.fresh.insert(node, info);
+                    }
+                }
+                // Busy: it must not be cut off now.
+                ctx.timer(T_PAIRING, PAIRING_MS);
+            }
+            Step::ProtocolDone => {
+                // Added: the stick waits for us to stop, then says it is done.
+                self.queue.push_front(Job::Pairing {
+                    adding,
+                    mode: api::pairing::STOP,
+                    callback: true,
+                });
+            }
+            Step::Done => {
+                let node = if node != 0 { node } else { self.pairing_node };
+                // The last stop, without a callback, returns the stick to normal.
+                self.stop_pairing(ctx);
+                if adding && node != 0 {
+                    ctx.info(format!("Z-Wave: {verb} node {node}; reading it"));
+                    self.nodes.entry(node).or_default();
+                    self.queue.push_back(Job::ProtocolInfo(node));
+                } else if !adding {
+                    self.forget(node, ctx);
+                }
+            }
+            Step::Failed => {
+                ctx.warn(format!(
+                    "Z-Wave: could not {what} the device; move it closer to the stick and try \
+                     again"
+                ));
+                self.stop_pairing(ctx);
+            }
+            Step::Other(_) => {}
+        }
+        self.pump(ctx);
+    }
+
+    /// A node removed from the network: its entities go too.
+    fn forget(&mut self, node: u8, ctx: &mut Ctx) {
+        if node == 0 || !self.nodes.contains_key(&node) {
+            ctx.info("Z-Wave: removed a device that was not in this network; it can be added now");
+            return;
+        }
+        ctx.info(format!("Z-Wave: removed node {node}"));
+        self.nodes.remove(&node);
+        self.fresh.remove(&node);
+        let prefix = format!("{node}-");
+        let gone: Vec<String> = self
+            .added
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in gone {
+            self.added.remove(&key);
+            ctx.remove_entity(&key);
+        }
+        self.queue
+            .retain(|j| !matches!(j, Job::Send { node: n, .. } | Job::ProtocolInfo(n) | Job::NodeInfo(n) if *n == node));
+        self.save(ctx);
+    }
+
+    /// The stick itself, as the device the pairing control belongs to.
+    fn stick(&self) -> DeviceDesc {
+        DeviceDesc::new(
+            &format!("zwave-{:08x}-{}", self.home.unwrap_or(0), self.own),
+            "Z-Wave stick",
+        )
+        .model("Z-Wave controller")
     }
 
     // Saved data.

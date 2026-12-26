@@ -35,6 +35,8 @@ struct Stick {
     funcs: Vec<u8>,
     /// How many of the plugin's actions it has read.
     seen: usize,
+    /// Listening for a device to add (`Some(true)`) or remove, with the callback ID.
+    pairing: Option<(bool, u8)>,
 }
 
 impl Default for Stick {
@@ -50,6 +52,7 @@ impl Default for Stick {
             sent: Vec::new(),
             funcs: Vec::new(),
             seen: 0,
+            pairing: None,
         }
     }
 }
@@ -114,12 +117,27 @@ impl Stick {
                     p.extend([0x05, 0x00]);
                     out.extend(response(0x02, &p));
                 }
+                0x4A | 0x4B => {
+                    let adding = func == 0x4A;
+                    match (payload[0], payload[1]) {
+                        (0xC1, cb) => {
+                            self.pairing = Some((adding, cb));
+                            out.extend(frame::request(func, &[cb, 0x01, 0, 0]));
+                        }
+                        // The stop after "protocol done": done.
+                        (0x05, cb) if cb != 0 => {
+                            out.extend(frame::request(func, &[cb, 0x06, 10, 0]));
+                        }
+                        _ => self.pairing = None,
+                    }
+                }
                 0x41 => {
                     let info: &[u8] = match payload[0] {
                         4 => &[0xD3, 0x9C, 0x01, 0x04, 0x10, 0x01],
                         6 => &[0xD3, 0x9C, 0x01, 0x04, 0x11, 0x01],
                         8 => &[0x52, 0x9C, 0x01, 0x04, 0x20, 0x01],
                         9 => &[0xD3, 0x9C, 0x01, 0x04, 0x10, 0x01],
+                        10 => &[0x52, 0x9C, 0x01, 0x04, 0x21, 0x01],
                         _ => &[0; 6],
                     };
                     out.extend(response(0x41, info));
@@ -181,6 +199,11 @@ impl Stick {
             }
             (8, [0x30, 0x02]) => vec![vec![0x30, 0x03, 0x00, 0x0A]],
             (8, [0x80, 0x02]) => vec![vec![0x80, 0x03, 0x5A]],
+            // Node 10, a sleeping multisensor that was just added.
+            (10, [0x31, 0x01]) => vec![vec![0x31, 0x02, 0x01]],
+            (10, [0x31, 0x04, ..]) => vec![vec![0x31, 0x05, 0x01, 0x22, 0x00, 0xD7]],
+            (10, [0x80, 0x02]) => vec![vec![0x80, 0x03, 0x64]],
+            (10, [0x84, 0x05]) => vec![vec![0x84, 0x06, 0x00, 0x0E, 0x10, 0x00]],
             (9, [0x60, 0x07]) => vec![vec![0x60, 0x08, 0x00, 0x02]],
             (9, [0x60, 0x09, e]) => vec![vec![0x60, 0x0A, *e, 0x10, 0x01, 0x25, 0x32]],
             (9, [0x60, 0x0D, 0x00, e, 0x25, 0x02]) => {
@@ -201,6 +224,46 @@ impl Stick {
             }
             _ => vec![],
         }
+    }
+}
+
+impl Stick {
+    /// A device's pairing button is pressed: the steps the stick reports.
+    fn press(&self, node: u8) -> Vec<u8> {
+        let Some((adding, cb)) = self.pairing else {
+            return Vec::new();
+        };
+        let func = if adding { 0x4A } else { 0x4B };
+        let mut out = frame::request(func, &[cb, 0x02, 0, 0]);
+        if adding {
+            out.extend(frame::request(
+                func,
+                &[
+                    cb, 0x03, node, 8, 0x04, 0x21, 0x01, 0x31, 0x80, 0x84, 0x72, 0x85,
+                ],
+            ));
+            out.extend(frame::request(func, &[cb, 0x05, node, 0]));
+        } else {
+            out.extend(frame::request(func, &[cb, 0x03, node, 0]));
+            out.extend(frame::request(func, &[cb, 0x06, node, 0]));
+        }
+        out
+    }
+}
+
+fn pick(h: &mut H, option: &str) {
+    h.send(Event::Command {
+        entity: "pairing".into(),
+        command: Command::SelectOption {
+            option: option.into(),
+        },
+    });
+}
+
+fn text(h: &H, key: &str) -> Option<String> {
+    match h.state(key) {
+        Some(EntityState::Text { value }) => value.clone(),
+        _ => None,
     }
 }
 
@@ -625,4 +688,94 @@ fn reports_before_the_network_is_read_wait_for_the_device_to_be_known() {
             .iter()
             .all(|d| d.manufacturer.as_deref() == Some("Aeotec"))
     );
+}
+
+#[test]
+fn a_device_is_added_from_enbygg_and_read_at_once() {
+    let mut stick = Stick::default();
+    let mut h = started(&mut stick);
+    assert_eq!(text(&h, "pairing").as_deref(), Some("off"));
+    pick(&mut h, "add a device");
+    run(&mut h, &mut stick);
+    assert_eq!(text(&h, "pairing").as_deref(), Some("add a device"));
+    assert!(stick.pairing.is_some());
+    assert!(
+        h.messages()
+            .iter()
+            .any(|m| m.contains("ready to add a device"))
+    );
+
+    let steps = stick.press(10);
+    h.send(Event::Received {
+        conn: CONN,
+        data: steps,
+    });
+    run(&mut h, &mut stick);
+    assert!(stick.pairing.is_none(), "the stick is back to normal");
+    assert_eq!(text(&h, "pairing").as_deref(), Some("off"));
+    assert!(h.messages().iter().any(|m| m.contains("added node 10")));
+    // Asleep by nature, but awake after being added: read now, its wake-ups sent to us, then
+    // told to sleep.
+    assert_eq!(h.number("10-0-sensor-1"), Some(21.5));
+    assert_eq!(h.number("10-0-battery"), Some(100.0));
+    assert!(
+        stick
+            .sent
+            .contains(&(10, vec![0x84, 0x04, 0x00, 0x0E, 0x10, 0x01]))
+    );
+    assert!(stick.sent.contains(&(10, vec![0x85, 0x01, 0x01, 0x01])));
+    assert_eq!(stick.sent.last(), Some(&(10, vec![0x84, 0x08])));
+    assert!(h.stored.as_ref().unwrap()["nodes"]["10"].is_object());
+}
+
+#[test]
+fn a_device_is_removed_with_its_entities() {
+    let mut stick = Stick::default();
+    let mut h = started(&mut stick);
+    pick(&mut h, "remove a device");
+    run(&mut h, &mut stick);
+    let steps = stick.press(4);
+    h.send(Event::Received {
+        conn: CONN,
+        data: steps,
+    });
+    run(&mut h, &mut stick);
+    assert!(h.messages().iter().any(|m| m.contains("removed node 4")));
+    assert!(!h.entities.keys().any(|k| k.starts_with("4-")));
+    assert!(h.entities.contains_key("6-0-light"));
+    assert!(h.stored.as_ref().unwrap()["nodes"].get("4").is_none());
+    assert!(stick.pairing.is_none());
+    assert_eq!(text(&h, "pairing").as_deref(), Some("off"));
+}
+
+#[test]
+fn listening_for_a_device_stops_by_itself_or_when_told() {
+    let mut stick = Stick::default();
+    let mut h = started(&mut stick);
+    pick(&mut h, "add a device");
+    run(&mut h, &mut stick);
+    // Commands wait while the stick listens.
+    h.send(Event::Command {
+        entity: "4-0-switch".into(),
+        command: Command::TurnOff { transition: None },
+    });
+    run(&mut h, &mut stick);
+    assert!(stick.plug);
+    h.advance(60_000);
+    run(&mut h, &mut stick);
+    assert!(stick.pairing.is_none());
+    assert!(
+        h.messages()
+            .iter()
+            .any(|m| m.contains("no device was found"))
+    );
+    assert_eq!(text(&h, "pairing").as_deref(), Some("off"));
+    assert!(!stick.plug, "and are sent after");
+
+    pick(&mut h, "remove a device");
+    run(&mut h, &mut stick);
+    assert!(stick.pairing.is_some());
+    pick(&mut h, "off");
+    run(&mut h, &mut stick);
+    assert!(stick.pairing.is_none());
 }
