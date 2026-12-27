@@ -384,7 +384,7 @@ normal polling:
   0–1999; `unit` for another unit behind the same gateway) and lists every register that answered,
   as unsigned, signed and hex. **Scan, change one thing on the device, scan again**: the second
   answer's `changed` lists the registers that differ, which is how you find which is which. A
-  narrower second scan compares only the registers both read. Addresses are protocol addresses (from 0); with an `offset`,
+  second scan that is narrower or wider compares only the registers both read. Addresses are protocol addresses (from 0); with an `offset`,
   each result also gives its `register` number, which is what `[[plugin.register]]` takes. One
   scan reads at most 10 000
   registers, and a find or scan that is still going after 25 minutes answers with what it has

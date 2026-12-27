@@ -160,8 +160,40 @@ pub struct Modbus {
     survey: Option<survey::Survey>,
     /// Whether the survey sends next, so polling goes on during a scan.
     survey_turn: bool,
-    /// `unit/table` → the registers the last scan of it found, for `changed`.
-    scanned: std::collections::BTreeMap<String, std::collections::BTreeMap<u16, u16>>,
+    /// `unit/table` → what earlier scans of it read, for `changed`.
+    scanned: std::collections::BTreeMap<String, Scanned>,
+}
+
+/// What earlier scans of one table read: the values that answered, and every range they
+/// covered, answered or not. `changed` compares only where an earlier scan looked.
+#[derive(Default)]
+struct Scanned {
+    values: std::collections::BTreeMap<u16, u16>,
+    /// Ranges read so far, sorted and merged.
+    covered: Vec<std::ops::RangeInclusive<u16>>,
+}
+
+impl Scanned {
+    fn covers(&self, address: u16) -> bool {
+        self.covered.iter().any(|r| r.contains(&address))
+    }
+
+    fn cover(&mut self, range: std::ops::RangeInclusive<u16>) {
+        self.covered.push(range);
+        self.covered.sort_by_key(|r| *r.start());
+        let mut merged: Vec<std::ops::RangeInclusive<u16>> = Vec::new();
+        for r in self.covered.drain(..) {
+            match merged.last_mut() {
+                Some(last) if u32::from(*r.start()) <= u32::from(*last.end()) + 1 => {
+                    if r.end() > last.end() {
+                        *last = *last.start()..=*r.end();
+                    }
+                }
+                _ => merged.push(r),
+            }
+        }
+        self.covered = merged;
+    }
 }
 
 impl Plugin for Modbus {
@@ -812,15 +844,25 @@ impl Modbus {
         ctx.cancel_timer(T_DEADLINE);
         let mut result = s.report(&self.label(), ctx.now_ms());
         if let (Ok(out), Some((slot, range, values))) = (result.as_mut(), s.scanned()) {
-            // Only the registers both scans read: a narrower scan doesn't make the rest vanish.
+            // Only where both this scan and an earlier one looked: a narrower scan doesn't make
+            // the rest vanish, and a wider one doesn't make everything new.
             let known = self.scanned.entry(slot).or_default();
-            let before: std::collections::BTreeMap<u16, u16> =
-                known.range(range.clone()).map(|(a, v)| (*a, *v)).collect();
-            if !before.is_empty() {
-                out["changed"] = serde_json::json!(enbygg_modbus::scan::compare(&before, values));
+            if range.clone().any(|a| known.covers(a)) {
+                let before: std::collections::BTreeMap<u16, u16> = known
+                    .values
+                    .range(range.clone())
+                    .map(|(a, v)| (*a, *v))
+                    .collect();
+                let after: std::collections::BTreeMap<u16, u16> = values
+                    .iter()
+                    .filter(|(a, _)| known.covers(**a))
+                    .map(|(a, v)| (*a, *v))
+                    .collect();
+                out["changed"] = serde_json::json!(enbygg_modbus::scan::compare(&before, &after));
             }
-            known.retain(|a, _| !range.contains(a));
-            known.extend(values.iter().map(|(a, v)| (*a, *v)));
+            known.values.retain(|a, _| !range.contains(a));
+            known.values.extend(values.iter().map(|(a, v)| (*a, *v)));
+            known.cover(range);
         }
         // Results are protocol addresses; `[[plugin.register]]` takes register numbers, which
         // differ by the `offset`. Give both, so what is copied is right.

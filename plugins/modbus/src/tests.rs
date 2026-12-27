@@ -628,6 +628,58 @@ fn a_narrower_scan_compares_only_what_both_read() {
 }
 
 #[test]
+fn a_wider_scan_compares_only_what_both_read() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(
+        &mut h,
+        &mut unit,
+        1,
+        "scan",
+        json!({"first": 0, "last": 49}),
+    );
+    unit.holding.insert(5, 9);
+    call(
+        &mut h,
+        &mut unit,
+        2,
+        "scan",
+        json!({"first": 0, "last": 199}),
+    );
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 5, "before": 0, "after": 9}]),
+        "{r}"
+    );
+    // Two scans side by side count as covered together; a scan that overlaps nothing read
+    // before has nothing to compare.
+    call(
+        &mut h,
+        &mut unit,
+        3,
+        "scan",
+        json!({"first": 300, "last": 320}),
+    );
+    let r = reply(&unit, 3).unwrap();
+    assert!(r.get("changed").is_none(), "{r}");
+    unit.holding.insert(310, 4);
+    call(
+        &mut h,
+        &mut unit,
+        4,
+        "scan",
+        json!({"first": 150, "last": 349}),
+    );
+    let r = reply(&unit, 4).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 310, "before": 0, "after": 4}]),
+        "{r}"
+    );
+}
+
+#[test]
 fn a_find_counts_the_polling_in_between() {
     let mut unit = FakeUnit::vtc700();
     // 247 units × (4 s + a poll read of 4 s) is 33 minutes.
