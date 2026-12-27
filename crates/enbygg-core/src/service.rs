@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::context::Context;
 
@@ -130,9 +130,21 @@ impl ServiceRegistry {
         let all = self.services.read();
         let mut out = Map::new();
         for (domain, services) in all.iter() {
+            // Like HA, say which return a response: the frontend only asks those for one.
             let d: Map<String, Value> = services
                 .iter()
-                .map(|(name, s)| (name.clone(), s.description.clone()))
+                .map(|(name, s)| {
+                    let mut desc = s.description.clone();
+                    let optional = match s.supports_response {
+                        SupportsResponse::None => None,
+                        SupportsResponse::Optional => Some(true),
+                        SupportsResponse::Only => Some(false),
+                    };
+                    if let (Some(optional), Value::Object(m)) = (optional, &mut desc) {
+                        m.insert("response".into(), json!({ "optional": optional }));
+                    }
+                    (name.clone(), desc)
+                })
                 .collect();
             out.insert(domain.clone(), Value::Object(d));
         }
