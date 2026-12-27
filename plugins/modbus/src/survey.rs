@@ -22,9 +22,13 @@ use crate::{NO_ANSWER, Req};
 const DEFAULT_LAST_UNIT: u16 = 247;
 const DEFAULT_LAST: u16 = 1999;
 const DEFAULT_BLOCK: u16 = 50;
-/// The longest a find may take if no unit answers: below the 30 minutes the host waits for a
-/// reply, leaving room for the polling in between.
-const MAX_FIND_MS: u64 = 20 * 60_000;
+/// The longest a find may take if no unit answers, polling in between included: below the 30
+/// minutes the host waits for a reply.
+const MAX_FIND_MS: u64 = 25 * 60_000;
+/// The most registers one scan reads. A device that refuses every block costs about 1.2 reads
+/// per register (the block, its pieces, then each register), so 10 000 registers is about 12 000
+/// reads: 20 minutes at 100 ms a read on a slow RS-485 gateway.
+const MAX_SCAN: u32 = 10_000;
 
 enum Kind {
     Find {
@@ -53,10 +57,12 @@ pub(crate) struct Survey {
 
 impl Survey {
     /// A search of unit addresses `first..=last` (default 1–247).
+    /// `polling`: the device has registers polled in between, which may time out as well.
     pub(crate) fn find(
         call: u32,
         data: &Json,
         timeout_ms: u64,
+        polling: bool,
         now_ms: i64,
     ) -> Result<Self, String> {
         let first = number(data, "first", 1)?;
@@ -67,13 +73,15 @@ impl Survey {
         if last < first {
             return Err(format!("last ({last}) is before first ({first})"));
         }
-        let worst_ms = u64::from(last - first + 1) * timeout_ms;
+        // With polling, each try may wait behind a poll read that times out too.
+        let per_try_ms = timeout_ms * if polling { 2 } else { 1 };
+        let worst_ms = u64::from(last - first + 1) * per_try_ms;
         if worst_ms > MAX_FIND_MS {
-            let fit = (MAX_FIND_MS / timeout_ms.max(1)).max(1);
+            let fit = (MAX_FIND_MS / per_try_ms.max(1)).max(1);
             return Err(format!(
                 "trying units {first}–{last} could take {} minutes if none answers \
-                 ({timeout_ms} ms each), more than a call may wait: try up to {fit} units at a \
-                 time with `first` and `last`",
+                 ({per_try_ms} ms each, polling included), more than a call may wait: try up to \
+                 {fit} units at a time with `first` and `last`",
                 worst_ms.div_ceil(60_000)
             ));
         }
@@ -108,6 +116,13 @@ impl Survey {
         };
         let first = number(data, "first", 0)?;
         let last = number(data, "last", DEFAULT_LAST)?;
+        if last >= first && u32::from(last - first) + 1 > MAX_SCAN {
+            return Err(format!(
+                "{first}–{last} is {} registers; a scan reads at most {MAX_SCAN} at a time, so \
+                 the call can finish: split it with `first` and `last`",
+                u32::from(last - first) + 1
+            ));
+        }
         Ok(Self {
             call,
             started_ms: now_ms,

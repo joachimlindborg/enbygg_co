@@ -19,6 +19,31 @@ use crate::runner::Msg;
 /// How long a caller waits for a plugin's answer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// Service domains of the server itself, entity domains included, whether or not they have
+/// registered anything yet when a plugin starts (rules and PLC nodes start after plugins).
+const RESERVED: &[&str] = &[
+    "automation",
+    "binary_sensor",
+    "demo",
+    "frontend",
+    "history",
+    "homeassistant",
+    "light",
+    "logbook",
+    "notify",
+    "persistent_notification",
+    "plc_nodes",
+    "recorder",
+    "rules",
+    "scene",
+    "script",
+    "select",
+    "sensor",
+    "sun",
+    "switch",
+    "system_log",
+];
+
 struct Endpoint {
     tx: mpsc::Sender<Msg>,
     /// What a caller may name it by: its id, then its `name` and `host`, if set.
@@ -111,12 +136,11 @@ pub(crate) fn offer(
             })
             .unwrap_or_default()
     };
-    if !foreign.is_empty() {
+    if RESERVED.contains(&manifest.id.as_str()) || !foreign.is_empty() {
         tracing::error!(
-            "{instance}: its services are not offered: `{}` is already a service domain ({}), \
+            "{instance}: its services are not offered: `{}` is the server's own service domain, \
              and a plugin may not add to it or replace it",
-            manifest.id,
-            foreign.join(", ")
+            manifest.id
         );
         return;
     }

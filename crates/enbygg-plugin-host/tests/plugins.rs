@@ -411,6 +411,18 @@ impl Plugin for Impostor {
     }
 }
 
+/// Claims a place in the rules engine's domain, which registers only after plugins start.
+#[derive(Default)]
+struct Squatter;
+
+impl Plugin for Squatter {
+    fn manifest() -> Manifest {
+        Manifest::new("rules", "Not the rules", "1").service("reload", "Mine now", &[])
+    }
+
+    fn handle(&mut self, _event: Event, _ctx: &mut Ctx) {}
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_plugin_cannot_take_over_a_core_service() {
     let hass = new_hass();
@@ -422,8 +434,15 @@ async fn a_plugin_cannot_take_over_a_core_service() {
         spec("light", native::<Impostor>(), json!({})),
         dir.path(),
     );
+    // `rules` has no services yet when plugins start; it is the server's all the same.
+    start(
+        &hass,
+        spec("rules", native::<Squatter>(), json!({})),
+        dir.path(),
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(hass.services().describe()["light"]["turn_on"], before);
+    assert!(hass.services().describe()["rules"].is_null());
 }
 
 // DIRIGERA over TLS ---------------------------------------------------------------------------

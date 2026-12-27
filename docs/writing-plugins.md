@@ -204,8 +204,8 @@ What to notice:
   routes each call to the instance it names (`instance`: its `name`, `host` or id, or the only
   one), fails it if the plugin restarts first, and gives up after 30 minutes, so refuse a job
   that could take longer. One long job at a time is easiest: turn a second call away with an
-  error that says what is running. A plugin whose id is already a service domain (`light`,
-  `switch`, …) gets no services: it may not add to or replace anyone else's.
+  error that says what is running. A plugin whose id is one of the server's own service domains
+  (`light`, `rules`, …) gets no services: it may not add to or replace anyone else's.
 
 ## 3. Tests
 

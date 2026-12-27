@@ -767,7 +767,13 @@ impl Modbus {
                 "not connected to {}:{}; check that it is on and reachable",
                 self.host, self.port
             )),
-            "find" => survey::Survey::find(call, data, self.timeout_ms, ctx.now_ms()),
+            "find" => survey::Survey::find(
+                call,
+                data,
+                self.timeout_ms,
+                !self.blocks.is_empty(),
+                ctx.now_ms(),
+            ),
             "scan" => survey::Survey::scan(call, data, self.unit, ctx.now_ms()),
             other => Err(format!("no service `{other}`")),
         };
@@ -829,7 +835,10 @@ impl Modbus {
             self.silent += 1;
         }
         self.answered(p.job, Err(MbError::Exception(Exception(NO_ANSWER))), ctx);
-        if self.silent >= MAX_SILENT {
+        // During a find or scan, silence is mostly what is being looked for (a wrong `unit` is
+        // when people search): reconnecting would only end the search. A dropped connection
+        // still ends it, through `Closed`.
+        if self.silent >= MAX_SILENT && self.survey.is_none() {
             ctx.warn(format!(
                 "{} requests in a row went unanswered; reconnecting",
                 self.silent

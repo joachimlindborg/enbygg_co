@@ -584,7 +584,7 @@ fn a_find_that_could_outlast_the_call_is_refused() {
     call(&mut h, &mut unit, 1, "find", json!({}));
     let e = reply(&unit, 1).unwrap_err();
     assert!(
-        e.contains("42 minutes") && e.contains("up to 120 units"),
+        e.contains("42 minutes") && e.contains("up to 150 units"),
         "{e}"
     );
     // A narrower one is fine.
@@ -613,5 +613,69 @@ fn a_narrower_scan_compares_only_what_both_read() {
         r["changed"],
         json!([{"address": 120, "before": 0, "after": 1}]),
         "{r}"
+    );
+}
+
+#[test]
+fn a_find_counts_the_polling_in_between() {
+    let mut unit = FakeUnit::vtc700();
+    // 247 units × (4 s + a poll read of 4 s) is 33 minutes.
+    let mut h = started(
+        json!({"host": "10.0.0.7", "profile": "systemair-residential",
+                               "timeout_ms": 4_000}),
+    );
+    unit.answer(&mut h);
+    call(&mut h, &mut unit, 1, "find", json!({}));
+    let e = reply(&unit, 1).unwrap_err();
+    assert!(
+        e.contains("33 minutes") && e.contains("up to 187 units"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_find_with_the_wrong_unit_set_is_not_ended_by_reconnecting() {
+    // The config says unit 9; the device is unit 1, and the gateway is quiet about the rest:
+    // the polls time out, which is why the user searches.
+    let mut unit = FakeUnit::vtc700();
+    unit.quiet_others = true;
+    let mut h = started(json!({"host": "10.0.0.7", "unit": 9,
+                               "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    call(&mut h, &mut unit, 1, "find", json!({"last": 10}));
+    for _ in 0..40 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], json!([{"unit": 1, "value": 0}]), "{r}");
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Close { .. })));
+    // Afterwards, silence reconnects again as before.
+    for _ in 0..4 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    assert!(
+        unit.log.iter().any(|m| m.contains("reconnecting")),
+        "{:?}",
+        unit.log
+    );
+}
+
+#[test]
+fn a_scan_reads_at_most_ten_thousand_registers() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(
+        &mut h,
+        &mut unit,
+        1,
+        "scan",
+        json!({"first": 0, "last": 20_000}),
+    );
+    let e = reply(&unit, 1).unwrap_err();
+    assert!(
+        e.contains("20001 registers") && e.contains("at most 10000"),
+        "{e}"
     );
 }
