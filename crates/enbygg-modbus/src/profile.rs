@@ -390,6 +390,23 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// What a PLC node needs to poll these registers, without what only the server shows:
+    /// names, units, icons and the like. The node keeps it in its small settings flash.
+    /// `name` stays, empty, because nodes with older firmware require the field.
+    pub fn for_node(&self) -> Self {
+        let mut r = self.clone();
+        for d in &mut r.registers {
+            d.name.clear();
+            d.unit = None;
+            d.device_class = None;
+            d.state_class = None;
+            d.precision = None;
+            d.icon = None;
+            d.diagnostic = false;
+        }
+        r
+    }
+
     /// `profile` (if any), then `extra` registers (a key the profile has replaces its
     /// register), then an `offset` override; checked with [`validate`], and refused if a
     /// writable register writes to EEPROM unless `allow_persistent`.

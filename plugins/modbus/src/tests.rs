@@ -235,6 +235,86 @@ fn a_vtc_700_becomes_entities() {
 }
 
 #[test]
+fn a_vr_700_shows_its_rotor_set_point_and_airflows() {
+    // Values a real VR 700 (firmware 3.5.0) gave in a scan; registers as the manual numbers them.
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.clear();
+    for (reg, v) in [
+        (501, 1),
+        (502, 3),
+        (503, 5),
+        (504, 0),
+        (101, 2),
+        (102, 60),
+        (103, 60),
+        (104, 105),
+        (105, 105),
+        (106, 220),
+        (107, 220),
+        (108, 0),
+        (109, 50),
+        (110, 50),
+        (111, 2580),
+        (112, 2220),
+        (206, 70),
+        (207, 1),
+        (208, 120),
+        (209, 120),
+        (210, 145),
+        (211, 170),
+        (212, 195),
+        (213, 220),
+        (214, 185),
+        (215, 205),
+        (216, 149),
+        (217, 187),
+        (218, -28),
+        (351, 1),
+        (352, 1),
+        (601, 6),
+        (602, 220),
+        (651, 0),
+        (671, 0),
+        (751, 0b10),
+        (801, 0b1),
+        (802, 1),
+    ] {
+        unit.holding.insert(reg - 1, v as u16);
+    }
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+
+    let device = h.entities["fan_level"].device.as_ref().unwrap();
+    assert_eq!(device.model.as_deref(), Some("VR 700"));
+    assert_eq!(device.sw_version.as_deref(), Some("3.5.0"));
+    assert_eq!(
+        text(&h, "rotor_state").as_deref(),
+        Some("Rotor fault assumed")
+    );
+    assert_eq!(on(&h, "rotor_relay"), Some(true));
+    assert_eq!(on(&h, "rotor_alarm"), Some(false));
+    assert_eq!(on(&h, "emergency_thermostat_alarm"), Some(false));
+    assert_eq!(on(&h, "filter_alarm"), Some(true));
+    assert_eq!(h.number("temperature_setpoint"), Some(12.0));
+    assert_eq!(h.number("frost_protection_level"), Some(7.0));
+    assert_eq!(h.number("supply_airflow_low"), Some(60.0));
+    assert_eq!(h.number("extract_airflow_normal"), Some(105.0));
+    assert_eq!(h.number("supply_airflow_high"), Some(220.0));
+    assert_eq!(text(&h, "airflow_unit").as_deref(), Some("l/s"));
+    assert_eq!(text(&h, "defrost_state_vr").as_deref(), Some("Inactive"));
+    assert_eq!(h.number("outdoor_temperature"), Some(-2.8));
+    // The rotor alarm and the emergency thermostat are their own bits of 801.
+    unit.holding.insert(800, 0b1000_1001);
+    h.advance(10_000);
+    unit.answer(&mut h);
+    assert_eq!(on(&h, "rotor_alarm"), Some(true));
+    assert_eq!(on(&h, "emergency_thermostat_alarm"), Some(true));
+    assert_eq!(on(&h, "fan_alarm"), Some(false));
+    // Still read-only apart from the fan level.
+    assert!(unit.writes.is_empty());
+}
+
+#[test]
 fn choosing_a_fan_level_writes_register_101_and_reads_it_back() {
     let mut unit = FakeUnit::vtc700();
     let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));

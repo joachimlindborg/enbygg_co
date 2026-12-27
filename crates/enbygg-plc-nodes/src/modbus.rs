@@ -391,7 +391,7 @@ pub(crate) fn bus_message(devices: &[&BusDevice]) -> Json {
             "key": d.cfg.key,
             "unit": d.cfg.unit,
             "poll_ms": d.cfg.poll_ms,
-            "registers": d.cfg.registers,
+            "registers": d.cfg.registers.for_node(),
             "entities": d.entity_ids,
         })).collect::<Vec<_>>(),
     });
