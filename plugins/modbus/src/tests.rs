@@ -759,3 +759,21 @@ fn a_read_of_a_stopped_scan_does_not_count_for_the_next() {
     assert_eq!(r["registers"][0]["address"], 1000, "{r}");
     assert_eq!(r["registers"][0]["value"], 77, "{r}");
 }
+
+#[test]
+fn with_an_offset_a_scan_also_gives_register_numbers() {
+    // A manual that numbers registers from 1: register N is protocol address N − 1.
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(5, 42);
+    let mut h = started(json!({"host": "10.0.0.7", "offset": -1}));
+    call(&mut h, &mut unit, 1, "scan", json!({"first": 0, "last": 9}));
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["offset"], -1);
+    assert_eq!(r["registers"][5]["address"], 5);
+    assert_eq!(r["registers"][5]["register"], 6, "{r}");
+    // Without an offset the two are the same, and only `address` is given.
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(&mut h, &mut unit, 2, "scan", json!({"first": 0, "last": 9}));
+    let r = reply(&unit, 2).unwrap();
+    assert!(r["registers"][5].get("register").is_none(), "{r}");
+}

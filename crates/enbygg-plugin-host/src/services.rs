@@ -68,7 +68,14 @@ impl Directory {
             .map(|m| m.values().collect())
             .unwrap_or_default();
         let named = |e: &Endpoint, w: &str| e.names.iter().any(|n| n.eq_ignore_ascii_case(w));
+        let all: Vec<&Endpoint> = every
+            .iter()
+            .copied()
+            .filter(|e| !e.tx.is_closed())
+            .collect();
+        // Only when no running instance answers to the name does a stopped one explain why.
         if let Some(w) = wanted
+            && !all.iter().any(|e| named(e, w))
             && let Some(gone) = every.iter().find(|e| e.tx.is_closed() && named(e, w))
         {
             let id = gone.names.first().map_or(w, String::as_str);
@@ -76,7 +83,6 @@ impl Directory {
                 "the {plugin} plugin `{id}` has stopped: see the log for why"
             ));
         }
-        let all: Vec<&Endpoint> = every.into_iter().filter(|e| !e.tx.is_closed()).collect();
         let listed = || {
             all.iter()
                 .filter_map(|e| e.names.get(1).or(e.names.first()).map(String::as_str))

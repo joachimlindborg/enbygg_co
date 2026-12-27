@@ -822,6 +822,22 @@ impl Modbus {
             known.retain(|a, _| !range.contains(a));
             known.extend(values.iter().map(|(a, v)| (*a, *v)));
         }
+        // Results are protocol addresses; `[[plugin.register]]` takes register numbers, which
+        // differ by the `offset`. Give both, so what is copied is right.
+        if self.offset != 0
+            && let Ok(out) = result.as_mut()
+        {
+            out["offset"] = serde_json::json!(self.offset);
+            for key in ["registers", "changed"] {
+                if let Some(list) = out[key].as_array_mut() {
+                    for r in list {
+                        if let Some(a) = r["address"].as_i64() {
+                            r["register"] = serde_json::json!(a - i64::from(self.offset));
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(out) = &result {
             let n = out["found"]
                 .as_array()

@@ -393,6 +393,22 @@ async fn plugin_services_reach_the_named_instance() {
     assert!(e.contains("`echo-c` has stopped"), "{e}");
     let e = ask(json!({"text": "x"})).await.unwrap_err().to_string();
     assert!(e.contains("Kitchen, Garage") && !e.contains("Attic"), "{e}");
+    // A stopped instance with the same host as a running one doesn't hide the running one.
+    start(
+        &hass,
+        spec(
+            "echo-d",
+            native::<Echo>(),
+            json!({"host": "10.0.0.1", "fail": true}),
+        ),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = ask(json!({"text": "x", "instance": "10.0.0.1"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["from"], "Kitchen");
 }
 
 /// Claims to offer `light.turn_on`.
