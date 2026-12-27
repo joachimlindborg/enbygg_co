@@ -222,6 +222,7 @@ async fn route(
         service: service.to_string(),
         data: Json::Object(data),
         reply,
+        sent: tokio::time::Instant::now(),
     })
     .await
     .map_err(|_| format!("the {plugin} plugin is not running"))?;

@@ -202,8 +202,9 @@ What to notice:
   `<plugin id>.<name>`. A call arrives as `Event::Call { call, service, data }`; answer with
   `ctx.reply(call, Ok(json))` or `Err(message)`, right away or many events later. The host
   routes each call to the instance it names (`instance`: its `name`, `host` or id, or the only
-  one), fails it if the plugin restarts first, and gives up after 30 minutes, so refuse a job
-  that could take longer. One long job at a time is easiest: turn a second call away with an
+  one), fails it if the plugin restarts first, and gives up after 30 minutes. A call that waited
+  over a minute for a restart is turned away instead of started late, so a job may take up to
+  29 minutes: refuse one that could take longer. One long job at a time is easiest: turn a second call away with an
   error that says what is running. A plugin whose id is one of the server's own service domains
   (`light`, `rules`, …) gets no services: it may not add to or replace anyone else's.
 

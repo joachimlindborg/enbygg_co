@@ -35,6 +35,10 @@ const RESTART_MIN: Duration = Duration::from_secs(5);
 const RESTART_MAX: Duration = Duration::from_secs(600);
 /// A plugin that ran this long without crashing starts the backoff ladder from the bottom.
 const STABLE: Duration = Duration::from_secs(600);
+/// How long a service call may wait for the plugin to restart before it is turned away. The
+/// caller waits [`crate::services`]' 30 minutes in all, so a job the plugin limits to 25 still
+/// ends before the caller gives up.
+pub(crate) const CALL_WAIT: Duration = Duration::from_secs(60);
 const WS_IDLE: Duration = Duration::from_secs(90);
 const WS_PONG: Duration = Duration::from_secs(30);
 
@@ -52,6 +56,8 @@ pub(crate) enum Msg {
         service: String,
         data: Json,
         reply: oneshot::Sender<Result<Json, String>>,
+        /// When it was called, so a call that waited out a restart isn't started late.
+        sent: tokio::time::Instant,
     },
 }
 
@@ -207,7 +213,15 @@ impl Runner {
                     service,
                     data,
                     reply,
+                    sent,
                 } => {
+                    if sent.elapsed() > CALL_WAIT {
+                        let _ = reply.send(Err(format!(
+                            "the plugin was restarting when this was called, {} s ago: call again",
+                            sent.elapsed().as_secs()
+                        )));
+                        continue;
+                    }
                     self.next_call = self.next_call.wrapping_add(1);
                     let call = self.next_call;
                     self.calls.insert(call, reply);

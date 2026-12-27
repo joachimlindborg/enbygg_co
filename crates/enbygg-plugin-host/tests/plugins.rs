@@ -305,6 +305,44 @@ impl Plugin for Echo {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_call_that_waited_out_a_restart_is_turned_away() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |text: &str| {
+        let hass = hass.clone();
+        let data = json!({"text": text})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        async move {
+            hass.call_service("echo", "ask", data, Context::default(), true)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    start(
+        &hass,
+        spec("echo-a", native::<Echo>(), json!({})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Five quick crashes: the restart now waits 80 s.
+    for backoff in [5, 10, 20, 40, 0] {
+        let e = ask("crash").await.unwrap_err();
+        assert!(e.contains("restarted"), "{e}");
+        tokio::time::sleep(Duration::from_secs(backoff + 1)).await;
+    }
+    // Called during that wait: turned away once the plugin is back, not started 80 s late.
+    let e = ask("late").await.unwrap_err();
+    assert!(
+        e.contains("was restarting") && e.contains("call again"),
+        "{e}"
+    );
+    let r = ask("now").await.unwrap().unwrap();
+    assert_eq!(r["text"], "now");
+}
+
+#[tokio::test(start_paused = true)]
 async fn plugin_services_reach_the_named_instance() {
     let hass = new_hass();
     let dir = tempfile::tempdir().unwrap();
