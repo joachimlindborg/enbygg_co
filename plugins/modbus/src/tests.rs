@@ -717,3 +717,45 @@ fn a_slow_scan_answers_at_the_deadline_with_what_it_has() {
     let r = reply(&unit, 2).unwrap();
     assert!(r.get("changed").is_none(), "{r}");
 }
+
+#[test]
+fn a_read_of_a_stopped_scan_does_not_count_for_the_next() {
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(1000, 77);
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    h.take();
+    h.send(Event::Call {
+        call: 1,
+        service: "scan".into(),
+        data: json!({"last": 1999}),
+    });
+    // The first read (0–49) is in flight when the deadline stops the scan.
+    let frames: Vec<Vec<u8>> = h
+        .take()
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Send { data, .. } => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames.len(), 1);
+    h.send(Event::Timer { id: T_DEADLINE });
+    h.send(Event::Call {
+        call: 2,
+        service: "scan".into(),
+        data: json!({"first": 1000, "last": 1009}),
+    });
+    unit.answer(&mut h);
+    let r = reply(&unit, 1).unwrap();
+    assert!(r["failed"].as_str().unwrap().contains("first: 0"), "{r}");
+    // The old read's answer arrives now: dropped, and the new scan reads its own range.
+    let late = unit.reply(&frames[0]);
+    h.send(Event::Received {
+        conn: CONN,
+        data: late,
+    });
+    unit.answer(&mut h);
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(r["registers"][0]["address"], 1000, "{r}");
+    assert_eq!(r["registers"][0]["value"], 77, "{r}");
+}

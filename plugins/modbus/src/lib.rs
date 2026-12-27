@@ -53,6 +53,8 @@ const CONN: u32 = 1;
 const T_POLL: u32 = 1;
 const T_TIMEOUT: u32 = 2;
 const T_RECONNECT: u32 = 3;
+/// A find or scan has run as long as it may.
+const T_DEADLINE: u32 = 4;
 const DEFAULT_POLL_MS: u64 = 10_000;
 const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 const MAX_BACKOFF_MS: u64 = 60_000;
@@ -104,9 +106,10 @@ enum Job {
         req: Req,
         shown: Json,
     },
-    /// A read for a running find or scan, to `unit`.
+    /// A read for the find or scan answering `call`, to `unit`.
     Survey {
         unit: u8,
+        call: u32,
     },
 }
 
@@ -281,6 +284,13 @@ impl Plugin for Modbus {
                 }
             }
             Event::Timer { id: T_TIMEOUT } => self.timed_out(ctx),
+            Event::Timer { id: T_DEADLINE } => {
+                if let Some(s) = self.survey.as_mut() {
+                    s.stop();
+                }
+                self.finish_survey(ctx);
+                self.pump(ctx);
+            }
             Event::Command { entity, command } => self.command(&entity, &command, ctx),
             Event::Call {
                 call,
@@ -365,10 +375,6 @@ impl Modbus {
     /// Send the next job if nothing is waiting for an answer. A find or scan takes turns with
     /// the polling.
     fn pump(&mut self, ctx: &mut Ctx) {
-        if let Some(s) = self.survey.as_mut() {
-            s.expire(ctx.now_ms());
-            self.finish_survey(ctx);
-        }
         while self.pending.is_none() && self.connected {
             // The cycle is done once the queue runs dry, whether a survey read goes next or not.
             if self.queue.is_empty() && self.added && !self.poll_armed {
@@ -376,11 +382,13 @@ impl Modbus {
                 self.poll_armed = true;
                 ctx.timer(T_POLL, self.poll_ms);
             }
-            if let Some((unit, req)) = self.survey.as_ref().and_then(survey::Survey::next)
+            if let Some(s) = self.survey.as_ref()
+                && let Some((unit, req)) = s.next()
                 && (self.survey_turn || self.queue.is_empty())
             {
+                let call = s.call();
                 self.survey_turn = false;
-                self.send_to(unit, Job::Survey { unit }, req, ctx);
+                self.send_to(unit, Job::Survey { unit, call }, req, ctx);
                 return;
             }
             self.survey_turn = self.survey.is_some();
@@ -486,8 +494,10 @@ impl Modbus {
 
     fn answered(&mut self, job: Job, result: Result<Response<'_>, MbError>, ctx: &mut Ctx) {
         match job {
-            Job::Survey { .. } => {
-                if let Some(s) = self.survey.as_mut() {
+            Job::Survey { call, .. } => {
+                // A read of a survey that already answered (stopped at its deadline) is not the
+                // next survey's.
+                if let Some(s) = self.survey.as_mut().filter(|s| s.call() == call) {
                     s.heard(result);
                 }
                 self.finish_survey(ctx);
@@ -786,6 +796,8 @@ impl Modbus {
                 ctx.info(format!("{}: starting a {}", self.label(), s.what()));
                 self.survey = Some(s);
                 self.survey_turn = true;
+                // A timer, not the clock: it can't be fooled by the clock being set.
+                ctx.timer(T_DEADLINE, survey::DEADLINE_MS);
                 self.pump(ctx);
             }
             Err(e) => ctx.reply(call, Err(e)),
@@ -797,6 +809,7 @@ impl Modbus {
         let Some(s) = self.survey.take_if(|s| s.is_done()) else {
             return;
         };
+        ctx.cancel_timer(T_DEADLINE);
         let mut result = s.report(&self.label(), ctx.now_ms());
         if let (Ok(out), Some((slot, range, values))) = (result.as_mut(), s.scanned()) {
             // Only the registers both scans read: a narrower scan doesn't make the rest vanish.
@@ -877,6 +890,7 @@ impl Modbus {
         self.queue.clear();
         ctx.cancel_timer(T_TIMEOUT);
         ctx.cancel_timer(T_POLL);
+        ctx.cancel_timer(T_DEADLINE);
         self.poll_armed = false;
         if let Some(s) = self.survey.take() {
             ctx.reply(

@@ -27,7 +27,7 @@ const DEFAULT_BLOCK: u16 = 50;
 const MAX_FIND_MS: u64 = 25 * 60_000;
 /// However it goes, a find or scan answers within this long, with what it found so far: the
 /// host waits 30 minutes for a reply, and a call it gave up on would block the next one.
-pub(crate) const DEADLINE_MS: i64 = 25 * 60_000;
+pub(crate) const DEADLINE_MS: u64 = 25 * 60_000;
 /// The most registers one scan reads. A device that refuses every block costs about 1.2 reads
 /// per register (the block, its pieces, then each register), so 10 000 registers is about 12 000
 /// reads: 20 minutes at 100 ms a read on a slow RS-485 gateway.
@@ -234,9 +234,10 @@ impl Survey {
         }
     }
 
-    /// Stop at the deadline, noting where a next call can go on from.
-    pub(crate) fn expire(&mut self, now_ms: i64) {
-        if self.stopped.is_some() || now_ms - self.started_ms < DEADLINE_MS {
+    /// Stop at the deadline, noting where a next call can go on from (the read in flight is
+    /// still the next one).
+    pub(crate) fn stop(&mut self) {
+        if self.stopped.is_some() {
             return;
         }
         let Some((unit, Req::Read { address, .. })) = self.next() else {
