@@ -3,7 +3,7 @@
 //! `host` or its id, or the only one when there is one. The instance answers with a reply
 //! action, possibly many events later (a register scan takes hundreds of reads).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,18 +25,33 @@ struct Endpoint {
     names: Vec<String>,
 }
 
-/// Plugin id → instance id → where its calls go.
+/// Plugin id → instance id → where its calls go; and the `domain.service`s plugins registered,
+/// so a plugin can't take over anyone else's.
 #[derive(Default)]
-pub(crate) struct Directory(Mutex<BTreeMap<String, BTreeMap<String, Endpoint>>>);
+pub(crate) struct Directory {
+    endpoints: Mutex<BTreeMap<String, BTreeMap<String, Endpoint>>>,
+    owned: Mutex<BTreeSet<(String, String)>>,
+}
 
 impl Directory {
-    /// The instance of `plugin` that `wanted` names, or the only one.
+    /// The running instance of `plugin` that `wanted` names, or the only one. An instance that
+    /// stopped for good (its queue is closed) no longer counts.
     fn pick(&self, plugin: &str, wanted: Option<&str>) -> Result<mpsc::Sender<Msg>, String> {
-        let g = self.0.lock();
-        let all = g
+        let g = self.endpoints.lock();
+        let every: Vec<&Endpoint> = g
             .get(plugin)
-            .map(|m| m.values().collect::<Vec<_>>())
+            .map(|m| m.values().collect())
             .unwrap_or_default();
+        let named = |e: &Endpoint, w: &str| e.names.iter().any(|n| n.eq_ignore_ascii_case(w));
+        if let Some(w) = wanted
+            && let Some(gone) = every.iter().find(|e| e.tx.is_closed() && named(e, w))
+        {
+            let id = gone.names.first().map_or(w, String::as_str);
+            return Err(format!(
+                "the {plugin} plugin `{id}` has stopped: see the log for why"
+            ));
+        }
+        let all: Vec<&Endpoint> = every.into_iter().filter(|e| !e.tx.is_closed()).collect();
         let listed = || {
             all.iter()
                 .filter_map(|e| e.names.get(1).or(e.names.first()).map(String::as_str))
@@ -44,17 +59,16 @@ impl Directory {
                 .join(", ")
         };
         match wanted {
-            None if all.len() == 1 => Ok(all[0].tx.clone()),
-            None if all.is_empty() => Err(format!("no {plugin} plugin is set up")),
-            None => Err(format!(
-                "there are several {plugin} plugins: say which with `instance` ({})",
-                listed()
-            )),
+            None => match all.as_slice() {
+                [one] => Ok(one.tx.clone()),
+                [] => Err(format!("no {plugin} plugin is running")),
+                _ => Err(format!(
+                    "there are several {plugin} plugins: say which with `instance` ({})",
+                    listed()
+                )),
+            },
             Some(w) => {
-                let hits: Vec<&&Endpoint> = all
-                    .iter()
-                    .filter(|e| e.names.iter().any(|n| n.eq_ignore_ascii_case(w)))
-                    .collect();
+                let hits: Vec<&&Endpoint> = all.iter().filter(|e| named(e, w)).collect();
                 match hits.as_slice() {
                     [one] => Ok(one.tx.clone()),
                     [] => Err(format!(
@@ -82,19 +96,47 @@ pub(crate) fn offer(
         return;
     }
     let dir = hass.extension::<Directory>();
+
+    // A plugin's id becomes a service domain only if nothing else uses it: a plugin called
+    // `light` must not replace `light.turn_on` for the whole house.
+    let foreign: Vec<String> = {
+        let owned = dir.owned.lock();
+        hass.services().describe()[manifest.id.as_str()]
+            .as_object()
+            .map(|d| {
+                d.keys()
+                    .filter(|s| !owned.contains(&(manifest.id.clone(), (*s).clone())))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if !foreign.is_empty() {
+        tracing::error!(
+            "{instance}: its services are not offered: `{}` is already a service domain ({}), \
+             and a plugin may not add to it or replace it",
+            manifest.id,
+            foreign.join(", ")
+        );
+        return;
+    }
+
     let mut names = vec![instance.to_string()];
     for key in ["name", "host"] {
         if let Some(v) = config_str(config, key).filter(|v| !v.trim().is_empty()) {
             names.push(v);
         }
     }
-    dir.0
+    dir.endpoints
         .lock()
         .entry(manifest.id.clone())
         .or_default()
         .insert(instance.to_string(), Endpoint { tx, names });
 
     for svc in &manifest.services {
+        dir.owned
+            .lock()
+            .insert((manifest.id.clone(), svc.name.clone()));
         let mut fields = Map::new();
         for f in &svc.fields {
             fields.insert(

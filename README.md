@@ -377,11 +377,13 @@ normal polling:
 - `modbus.find` tries each unit address behind a gateway (`first`/`last`, default 1–247) and lists
   the units that answer. If nothing answers, it says whether the gateway answered for them (check
   the RS-485 wiring and the gateway's speed and parity) or nothing did. If every address answers,
-  it's a plain Modbus TCP device rather than a gateway.
+  it's a plain Modbus TCP device rather than a gateway. A search that could take over 20 minutes
+  if nothing answers (units × `timeout_ms`) is refused with how many units fit.
 - `modbus.scan` reads a range (`table`: holding, input, coil or discrete; `first`/`last`, default
   0–1999; `unit` for another unit behind the same gateway) and lists every register that answered,
   as unsigned, signed and hex. **Scan, change one thing on the device, scan again**: the second
-  answer's `changed` lists the registers that differ, which is how you find which is which.
+  answer's `changed` lists the registers that differ, which is how you find which is which. A
+  narrower second scan compares only the registers both read.
 
 With several Modbus devices, say which with `instance`: its `name`, its `host` or its id.
 - Tested against a fake Zigbee2MQTT

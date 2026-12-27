@@ -9,6 +9,7 @@
 //! Both send one read at a time, taking turns with the polling, and only read.
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 use enbygg_modbus::pdu::Response;
 use enbygg_modbus::profile::TableName;
@@ -21,6 +22,9 @@ use crate::{NO_ANSWER, Req};
 const DEFAULT_LAST_UNIT: u16 = 247;
 const DEFAULT_LAST: u16 = 1999;
 const DEFAULT_BLOCK: u16 = 50;
+/// The longest a find may take if no unit answers: below the 30 minutes the host waits for a
+/// reply, leaving room for the polling in between.
+const MAX_FIND_MS: u64 = 20 * 60_000;
 
 enum Kind {
     Find {
@@ -35,6 +39,8 @@ enum Kind {
     },
     Scan {
         unit: u8,
+        first: u16,
+        last: u16,
         scan: Scan,
     },
 }
@@ -60,6 +66,16 @@ impl Survey {
         }
         if last < first {
             return Err(format!("last ({last}) is before first ({first})"));
+        }
+        let worst_ms = u64::from(last - first + 1) * timeout_ms;
+        if worst_ms > MAX_FIND_MS {
+            let fit = (MAX_FIND_MS / timeout_ms.max(1)).max(1);
+            return Err(format!(
+                "trying units {first}–{last} could take {} minutes if none answers \
+                 ({timeout_ms} ms each), more than a call may wait: try up to {fit} units at a \
+                 time with `first` and `last`",
+                worst_ms.div_ceil(60_000)
+            ));
         }
         Ok(Self {
             call,
@@ -97,6 +113,8 @@ impl Survey {
             started_ms: now_ms,
             kind: Kind::Scan {
                 unit,
+                first,
+                last,
                 scan: Scan::new(table.table(), first, last, DEFAULT_BLOCK)?,
             },
         })
@@ -131,7 +149,7 @@ impl Survey {
                 };
                 (unit, read)
             }),
-            Kind::Scan { unit, scan } => scan.next().map(|(address, count)| {
+            Kind::Scan { unit, scan, .. } => scan.next().map(|(address, count)| {
                 let read = Req::Read {
                     table: scan.table(),
                     address,
@@ -195,11 +213,18 @@ impl Survey {
         self.next().is_none()
     }
 
-    /// For a finished scan: `unit/table`, under which its values are kept, and the values.
-    pub(crate) fn scanned(&self) -> Option<(String, &BTreeMap<u16, u16>)> {
+    /// For a finished scan: `unit/table`, under which its values are kept, the range it read,
+    /// and the values.
+    pub(crate) fn scanned(&self) -> Option<(String, RangeInclusive<u16>, &BTreeMap<u16, u16>)> {
         match &self.kind {
-            Kind::Scan { unit, scan } if scan.failed().is_none() => Some((
+            Kind::Scan {
+                unit,
+                first,
+                last,
+                scan,
+            } if scan.failed().is_none() => Some((
                 format!("{unit}/{}", enbygg_modbus::scan::table_name(scan.table())),
+                *first..=*last,
                 scan.values(),
             )),
             _ => None,
@@ -246,7 +271,7 @@ impl Survey {
                 }
                 Ok(out)
             }
-            Kind::Scan { unit, scan } => {
+            Kind::Scan { unit, scan, .. } => {
                 let mut out = serde_json::to_value(scan.report()).map_err(|e| e.to_string())?;
                 out["device"] = json!(device);
                 out["unit"] = json!(unit);

@@ -366,6 +366,12 @@ impl Modbus {
     /// the polling.
     fn pump(&mut self, ctx: &mut Ctx) {
         while self.pending.is_none() && self.connected {
+            // The cycle is done once the queue runs dry, whether a survey read goes next or not.
+            if self.queue.is_empty() && self.added && !self.poll_armed {
+                self.cycles += 1;
+                self.poll_armed = true;
+                ctx.timer(T_POLL, self.poll_ms);
+            }
             if let Some((unit, req)) = self.survey.as_ref().and_then(survey::Survey::next)
                 && (self.survey_turn || self.queue.is_empty())
             {
@@ -375,11 +381,6 @@ impl Modbus {
             }
             self.survey_turn = self.survey.is_some();
             let Some(job) = self.queue.pop_front() else {
-                if self.added && !self.poll_armed {
-                    self.cycles += 1;
-                    self.poll_armed = true;
-                    ctx.timer(T_POLL, self.poll_ms);
-                }
                 self.finish_survey(ctx);
                 return;
             };
@@ -787,11 +788,16 @@ impl Modbus {
             return;
         };
         let mut result = s.report(&self.label(), ctx.now_ms());
-        if let (Ok(out), Some((slot, values))) = (result.as_mut(), s.scanned()) {
-            if let Some(before) = self.scanned.get(&slot) {
-                out["changed"] = serde_json::json!(enbygg_modbus::scan::compare(before, values));
+        if let (Ok(out), Some((slot, range, values))) = (result.as_mut(), s.scanned()) {
+            // Only the registers both scans read: a narrower scan doesn't make the rest vanish.
+            let known = self.scanned.entry(slot).or_default();
+            let before: std::collections::BTreeMap<u16, u16> =
+                known.range(range.clone()).map(|(a, v)| (*a, *v)).collect();
+            if !before.is_empty() {
+                out["changed"] = serde_json::json!(enbygg_modbus::scan::compare(&before, values));
             }
-            self.scanned.insert(slot, values.clone());
+            known.retain(|a, _| !range.contains(a));
+            known.extend(values.iter().map(|(a, v)| (*a, *v)));
         }
         if let Ok(out) = &result {
             let n = out["found"]

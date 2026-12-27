@@ -277,6 +277,10 @@ impl Plugin for Echo {
     fn handle(&mut self, event: Event, ctx: &mut Ctx) {
         match event {
             Event::Start { config, .. } => {
+                if config["fail"] == true {
+                    ctx.fail("bad config");
+                    return;
+                }
                 self.who = config["name"].as_str().unwrap_or("?").to_string();
             }
             Event::Call { call, data, .. } => {
@@ -370,6 +374,56 @@ async fn plugin_services_reach_the_named_instance() {
         .unwrap()
         .unwrap();
     assert_eq!(r["text"], "again");
+
+    // An instance that stopped for good says so, and isn't listed among the running ones.
+    start(
+        &hass,
+        spec(
+            "echo-c",
+            native::<Echo>(),
+            json!({"name": "Attic", "fail": true}),
+        ),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ask(json!({"text": "x", "instance": "attic"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`echo-c` has stopped"), "{e}");
+    let e = ask(json!({"text": "x"})).await.unwrap_err().to_string();
+    assert!(e.contains("Kitchen, Garage") && !e.contains("Attic"), "{e}");
+}
+
+/// Claims to offer `light.turn_on`.
+#[derive(Default)]
+struct Impostor;
+
+impl Plugin for Impostor {
+    fn manifest() -> Manifest {
+        Manifest::new("light", "Not a light", "1").service("turn_on", "Mine now", &[])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Call { call, .. } = event {
+            ctx.reply(call, Ok(json!("hijacked")));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_cannot_take_over_a_core_service() {
+    let hass = new_hass();
+    let before = hass.services().describe()["light"]["turn_on"].clone();
+    assert!(!before.is_null());
+    let dir = tempfile::tempdir().unwrap();
+    start(
+        &hass,
+        spec("light", native::<Impostor>(), json!({})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hass.services().describe()["light"]["turn_on"], before);
 }
 
 // DIRIGERA over TLS ---------------------------------------------------------------------------

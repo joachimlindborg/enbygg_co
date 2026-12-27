@@ -23,6 +23,8 @@ struct FakeUnit {
     limit: Option<u16>,
     /// Answer whatever unit address a request names, like a plain Modbus TCP device.
     any_unit: bool,
+    /// Requests to other units get no answer at all (a gateway that stays quiet).
+    quiet_others: bool,
     /// The plugin's answers to service calls.
     replies: Vec<(u32, Result<serde_json::Value, String>)>,
 }
@@ -56,6 +58,7 @@ impl FakeUnit {
             mute: false,
             limit: None,
             any_unit: false,
+            quiet_others: false,
             replies: Vec::new(),
         }
     }
@@ -78,6 +81,9 @@ impl FakeUnit {
                 return;
             }
             for frame in sent {
+                if self.quiet_others && tcp::parse(&frame).is_ok_and(|f| f.unit != self.unit) {
+                    continue;
+                }
                 let reply = self.reply(&frame);
                 h.send(Event::Received {
                     conn: CONN,
@@ -541,4 +547,71 @@ fn one_survey_at_a_time_and_none_without_a_connection() {
     assert!(e.contains("lost the connection"), "{e}");
     call(&mut h, &mut unit, 6, "scan", json!({}));
     assert!(reply(&unit, 6).unwrap_err().contains("not connected"));
+}
+
+#[test]
+fn polling_goes_on_during_a_long_find() {
+    let mut unit = FakeUnit::vtc700();
+    unit.quiet_others = true;
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    // Units 2–20 don't answer: 19 timeouts of 2 s, several poll intervals.
+    call(&mut h, &mut unit, 1, "find", json!({"last": 20}));
+    let cycles = h.plugin.cycles;
+    unit.holding.insert(213, 191);
+    for _ in 0..20 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    // Each read of the cycle now waits behind a 2 s survey timeout, so a cycle takes about 20 s
+    // plus the 10 s pause; before the fix there were none until the find ended.
+    assert!(
+        h.plugin.cycles >= cycles + 2,
+        "{} → {}",
+        cycles,
+        h.plugin.cycles
+    );
+    assert_eq!(h.number("supply_temperature"), Some(19.1));
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], json!([{"unit": 1, "value": 0}]), "{r}");
+    assert_eq!(r["tries"], 20);
+}
+
+#[test]
+fn a_find_that_could_outlast_the_call_is_refused() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7", "timeout_ms": 10_000}));
+    call(&mut h, &mut unit, 1, "find", json!({}));
+    let e = reply(&unit, 1).unwrap_err();
+    assert!(
+        e.contains("42 minutes") && e.contains("up to 120 units"),
+        "{e}"
+    );
+    // A narrower one is fine.
+    call(&mut h, &mut unit, 2, "find", json!({"last": 100}));
+    assert!(reply(&unit, 2).is_ok());
+}
+
+#[test]
+fn a_narrower_scan_compares_only_what_both_read() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(&mut h, &mut unit, 1, "scan", json!({"last": 199}));
+    unit.holding.insert(5, 9);
+    call(&mut h, &mut unit, 2, "scan", json!({"first": 3, "last": 7}));
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 5, "before": 0, "after": 9}]),
+        "{r}"
+    );
+    // And the wide scan after it still knows the rest: only register 120 changed since.
+    unit.holding.insert(120, 1);
+    call(&mut h, &mut unit, 3, "scan", json!({"last": 199}));
+    let r = reply(&unit, 3).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 120, "before": 0, "after": 1}]),
+        "{r}"
+    );
 }
