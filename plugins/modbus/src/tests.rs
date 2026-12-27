@@ -19,6 +19,16 @@ struct FakeUnit {
     log: Vec<String>,
     /// Answer nothing (a dead bus behind the gateway).
     mute: bool,
+    /// Addresses from here up don't exist (an exception), if set.
+    limit: Option<u16>,
+    /// Answer whatever unit address a request names, like a plain Modbus TCP device.
+    any_unit: bool,
+    /// Requests to other units get no answer at all (a gateway that stays quiet).
+    quiet_others: bool,
+    /// Only single reads of every tenth register are answered; the rest get silence.
+    sparse: bool,
+    /// The plugin's answers to service calls.
+    replies: Vec<(u32, Result<serde_json::Value, String>)>,
 }
 
 impl FakeUnit {
@@ -48,6 +58,11 @@ impl FakeUnit {
             writes: Vec::new(),
             log: Vec::new(),
             mute: false,
+            limit: None,
+            any_unit: false,
+            quiet_others: false,
+            sparse: false,
+            replies: Vec::new(),
         }
     }
 
@@ -61,6 +76,7 @@ impl FakeUnit {
                     Action::Log { message, .. } | Action::Fail { message } => {
                         self.log.push(message)
                     }
+                    Action::Reply { call, result } => self.replies.push((call, result)),
                     _ => {}
                 }
             }
@@ -68,6 +84,17 @@ impl FakeUnit {
                 return;
             }
             for frame in sent {
+                if self.quiet_others && tcp::parse(&frame).is_ok_and(|f| f.unit != self.unit) {
+                    continue;
+                }
+                if self.sparse
+                    && !matches!(
+                        tcp::parse(&frame).map(|f| pdu::parse_request(f.pdu)),
+                        Ok(Ok(ServerRequest::Read { address, count: 1, .. })) if address % 10 == 0
+                    )
+                {
+                    continue;
+                }
                 let reply = self.reply(&frame);
                 h.send(Event::Received {
                     conn: CONN,
@@ -81,10 +108,15 @@ impl FakeUnit {
         let f = tcp::parse(frame).unwrap();
         let func = pdu::request_function(f.pdu);
         let mut out = [0u8; pdu::MAX_PDU];
-        let n = if f.unit != self.unit {
+        let n = if f.unit != self.unit && !self.any_unit {
             pdu::encode_exception(func, Exception::GATEWAY_TARGET_FAILED, &mut out).unwrap()
         } else {
             match pdu::parse_request(f.pdu) {
+                Ok(ServerRequest::Read { address, count, .. })
+                    if self.limit.is_some_and(|l| address + count > l) =>
+                {
+                    pdu::encode_exception(func, Exception::ILLEGAL_DATA_ADDRESS, &mut out).unwrap()
+                }
                 Ok(ServerRequest::Read { address, count, .. }) => pdu::encode_registers(
                     func,
                     (address..address + count).map(|a| *self.holding.get(&a).unwrap_or(&0)),
@@ -319,8 +351,15 @@ fn mistakes_in_the_config_are_explained() {
     };
     let m = fails(json!({"host": "x", "profile": "nibe"}));
     assert!(m.contains("systemair-residential"), "{m}");
-    let m = fails(json!({"host": "x"}));
-    assert!(m.contains("nothing to read"), "{m}");
+    // Only a host is fine: there is nothing to read yet, but the device can be explored.
+    let mut h = Harness::<Modbus>::new();
+    h.start(json!({"host": "x"}));
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Fail { .. })));
+    let m = h.messages().join("\n");
+    assert!(
+        m.contains("nothing to read") && m.contains("modbus.scan"),
+        "{m}"
+    );
     let m = fails(json!({"host": "x", "unit": 300, "profile": "systemair-residential"}));
     assert!(m.contains("`unit`"), "{m}");
     let writable_number = fails(json!({"host": "x", "register": [
@@ -336,4 +375,457 @@ fn mistakes_in_the_config_are_explained() {
     let dup = fails(json!({"host": "x", "register": [
         {"key": "a", "name": "A", "register": 1}, {"key": "a", "name": "B", "register": 2}]}));
     assert!(dup.contains("used twice"), "{dup}");
+}
+
+fn call(
+    h: &mut Harness<Modbus>,
+    unit: &mut FakeUnit,
+    id: u32,
+    service: &str,
+    data: serde_json::Value,
+) {
+    h.send(Event::Call {
+        call: id,
+        service: service.into(),
+        data,
+    });
+    unit.answer(h);
+}
+
+fn reply(unit: &FakeUnit, id: u32) -> Result<serde_json::Value, String> {
+    unit.replies
+        .iter()
+        .find(|(c, _)| *c == id)
+        .map(|(_, r)| r.clone())
+        .unwrap_or_else(|| panic!("no reply to call {id}: {:?}", unit.replies))
+}
+
+#[test]
+fn find_lists_the_units_behind_a_gateway() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    call(&mut h, &mut unit, 1, "find", json!({"last": 4}));
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], json!([{"unit": 1, "value": 0}]), "{r}");
+    assert_eq!(r["tries"], 4);
+    assert!(r.get("hint").is_none(), "{r}");
+    // The gateway's "target failed" for units 2–4 is not a reason to reconnect.
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Close { .. })));
+
+    // Nothing behind the gateway: a hint about the wiring and the speed.
+    call(
+        &mut h,
+        &mut unit,
+        2,
+        "find",
+        json!({"first": 10, "last": 12}),
+    );
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(r["found"], json!([]));
+    assert!(r["hint"].as_str().unwrap().contains("swap them"), "{r}");
+
+    // A device that answers on every address is not a gateway.
+    unit.any_unit = true;
+    call(&mut h, &mut unit, 3, "find", json!({"first": 1, "last": 3}));
+    let r = reply(&unit, 3).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 3);
+    assert!(
+        r["hint"]
+            .as_str()
+            .unwrap()
+            .contains("ignores the unit address"),
+        "{r}"
+    );
+
+    // Polling went on, and goes on.
+    assert_eq!(h.number("supply_temperature"), Some(18.2));
+    unit.holding.insert(213, 191);
+    h.advance(10_000);
+    unit.answer(&mut h);
+    assert_eq!(h.number("supply_temperature"), Some(19.1));
+
+    let bad = |data: serde_json::Value| {
+        let mut unit = FakeUnit::vtc700();
+        let mut h = started(json!({"host": "10.0.0.7"}));
+        call(&mut h, &mut unit, 9, "find", data);
+        reply(&unit, 9).unwrap_err()
+    };
+    assert!(bad(json!({"last": 300})).contains("1–247"));
+    assert!(bad(json!({"first": 5, "last": 2})).contains("before"));
+}
+
+#[test]
+fn find_over_a_silent_line_times_out_without_reconnecting() {
+    let mut unit = FakeUnit::vtc700();
+    unit.mute = true;
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(&mut h, &mut unit, 1, "find", json!({"first": 1, "last": 3}));
+    for _ in 0..3 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], json!([]));
+    assert_eq!(r["tries"], 3);
+    assert!(r["hint"].as_str().unwrap().contains("2000 ms"), "{r}");
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Close { .. })));
+}
+
+#[test]
+fn scan_reads_a_range_and_says_what_changed() {
+    let mut unit = FakeUnit::vtc700();
+    unit.limit = Some(100);
+    unit.holding.insert(5, 42);
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(
+        &mut h,
+        &mut unit,
+        1,
+        "scan",
+        json!({"first": 0, "last": 119}),
+    );
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], 100, "{r}");
+    assert_eq!(r["table"], "holding");
+    assert_eq!(r["unit"], 1);
+    assert_eq!(r["device"], "10.0.0.7:502");
+    let regs = r["registers"].as_array().unwrap();
+    assert_eq!(
+        regs[5],
+        json!({"address": 5, "value": 42, "signed": 42, "hex": "0x002A"})
+    );
+    // 0–49 and 50–99 answer; 100–119 is refused, then its pieces of 8, 8 and 4, then each
+    // of its 20 registers on its own: 2 + 1 + 3 + 20.
+    assert_eq!(r["requests"], 26, "{r}");
+    assert!(r.get("changed").is_none());
+
+    // Change something on the device, scan again: the difference is listed.
+    unit.holding.insert(5, 43);
+    call(
+        &mut h,
+        &mut unit,
+        2,
+        "scan",
+        json!({"first": 0, "last": 119}),
+    );
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 5, "before": 42, "after": 43}]),
+        "{r}"
+    );
+
+    // Another unit that isn't there: the scan gives up quickly, with advice.
+    call(
+        &mut h,
+        &mut unit,
+        3,
+        "scan",
+        json!({"unit": 7, "last": 199}),
+    );
+    let r = reply(&unit, 3).unwrap();
+    assert!(r["failed"].as_str().unwrap().contains("wiring"), "{r}");
+    assert_eq!(r["unit"], 7);
+}
+
+#[test]
+fn one_survey_at_a_time_and_none_without_a_connection() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7", "name": "Ventilation"}));
+    h.send(Event::Call {
+        call: 1,
+        service: "scan".into(),
+        data: json!({}),
+    });
+    // Not answered yet: a second call is turned away.
+    call(&mut h, &mut unit, 2, "find", json!({}));
+    let e = reply(&unit, 2).unwrap_err();
+    assert!(e.contains("already running on Ventilation"), "{e}");
+    // Losing the connection ends the scan with an error instead of silence.
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    h.send(Event::Call {
+        call: 5,
+        service: "scan".into(),
+        data: json!({}),
+    });
+    h.send(Event::Closed {
+        conn: CONN,
+        error: None,
+    });
+    unit.answer(&mut h);
+    let e = reply(&unit, 5).unwrap_err();
+    assert!(e.contains("lost the connection"), "{e}");
+    call(&mut h, &mut unit, 6, "scan", json!({}));
+    assert!(reply(&unit, 6).unwrap_err().contains("not connected"));
+}
+
+#[test]
+fn polling_goes_on_during_a_long_find() {
+    let mut unit = FakeUnit::vtc700();
+    unit.quiet_others = true;
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    // Units 2–20 don't answer: 19 timeouts of 2 s, several poll intervals.
+    call(&mut h, &mut unit, 1, "find", json!({"last": 20}));
+    let cycles = h.plugin.cycles;
+    unit.holding.insert(213, 191);
+    for _ in 0..20 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    // Each read of the cycle now waits behind a 2 s survey timeout, so a cycle takes about 20 s
+    // plus the 10 s pause; before the fix there were none until the find ended.
+    assert!(
+        h.plugin.cycles >= cycles + 2,
+        "{} → {}",
+        cycles,
+        h.plugin.cycles
+    );
+    assert_eq!(h.number("supply_temperature"), Some(19.1));
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], json!([{"unit": 1, "value": 0}]), "{r}");
+    assert_eq!(r["tries"], 20);
+}
+
+#[test]
+fn a_find_that_could_outlast_the_call_is_refused() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7", "timeout_ms": 10_000}));
+    call(&mut h, &mut unit, 1, "find", json!({}));
+    let e = reply(&unit, 1).unwrap_err();
+    assert!(
+        e.contains("42 minutes") && e.contains("up to 150 units"),
+        "{e}"
+    );
+    // A narrower one is fine.
+    call(&mut h, &mut unit, 2, "find", json!({"last": 100}));
+    assert!(reply(&unit, 2).is_ok());
+}
+
+#[test]
+fn a_narrower_scan_compares_only_what_both_read() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(&mut h, &mut unit, 1, "scan", json!({"last": 199}));
+    unit.holding.insert(5, 9);
+    call(&mut h, &mut unit, 2, "scan", json!({"first": 3, "last": 7}));
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 5, "before": 0, "after": 9}]),
+        "{r}"
+    );
+    // And the wide scan after it still knows the rest: only register 120 changed since.
+    unit.holding.insert(120, 1);
+    call(&mut h, &mut unit, 3, "scan", json!({"last": 199}));
+    let r = reply(&unit, 3).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 120, "before": 0, "after": 1}]),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_wider_scan_compares_only_what_both_read() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(
+        &mut h,
+        &mut unit,
+        1,
+        "scan",
+        json!({"first": 0, "last": 49}),
+    );
+    unit.holding.insert(5, 9);
+    call(
+        &mut h,
+        &mut unit,
+        2,
+        "scan",
+        json!({"first": 0, "last": 199}),
+    );
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 5, "before": 0, "after": 9}]),
+        "{r}"
+    );
+    // Two scans side by side count as covered together; a scan that overlaps nothing read
+    // before has nothing to compare.
+    call(
+        &mut h,
+        &mut unit,
+        3,
+        "scan",
+        json!({"first": 300, "last": 320}),
+    );
+    let r = reply(&unit, 3).unwrap();
+    assert!(r.get("changed").is_none(), "{r}");
+    unit.holding.insert(310, 4);
+    call(
+        &mut h,
+        &mut unit,
+        4,
+        "scan",
+        json!({"first": 150, "last": 349}),
+    );
+    let r = reply(&unit, 4).unwrap();
+    assert_eq!(
+        r["changed"],
+        json!([{"address": 310, "before": 0, "after": 4}]),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_find_counts_the_polling_in_between() {
+    let mut unit = FakeUnit::vtc700();
+    // 247 units × (4 s + a poll read of 4 s) is 33 minutes.
+    let mut h = started(
+        json!({"host": "10.0.0.7", "profile": "systemair-residential",
+                               "timeout_ms": 4_000}),
+    );
+    unit.answer(&mut h);
+    call(&mut h, &mut unit, 1, "find", json!({}));
+    let e = reply(&unit, 1).unwrap_err();
+    assert!(
+        e.contains("33 minutes") && e.contains("up to 187 units"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_find_with_the_wrong_unit_set_is_not_ended_by_reconnecting() {
+    // The config says unit 9; the device is unit 1, and the gateway is quiet about the rest:
+    // the polls time out, which is why the user searches.
+    let mut unit = FakeUnit::vtc700();
+    unit.quiet_others = true;
+    let mut h = started(json!({"host": "10.0.0.7", "unit": 9,
+                               "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    call(&mut h, &mut unit, 1, "find", json!({"last": 10}));
+    for _ in 0..40 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["found"], json!([{"unit": 1, "value": 0}]), "{r}");
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Close { .. })));
+    // Afterwards, silence reconnects again as before.
+    for _ in 0..4 {
+        h.advance(2_000);
+        unit.answer(&mut h);
+    }
+    assert!(
+        unit.log.iter().any(|m| m.contains("reconnecting")),
+        "{:?}",
+        unit.log
+    );
+}
+
+#[test]
+fn a_scan_reads_at_most_ten_thousand_registers() {
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(
+        &mut h,
+        &mut unit,
+        1,
+        "scan",
+        json!({"first": 0, "last": 20_000}),
+    );
+    let e = reply(&unit, 1).unwrap_err();
+    assert!(
+        e.contains("20001 registers") && e.contains("at most 10000"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_slow_scan_answers_at_the_deadline_with_what_it_has() {
+    // Answers only every tenth register, read on its own, and is silent otherwise: the silent
+    // runs never reach the scan's give-up count, so only the deadline ends it in time.
+    let mut unit = FakeUnit::vtc700();
+    unit.sparse = true;
+    let mut h = started(json!({"host": "10.0.0.7", "timeout_ms": 30_000}));
+    call(&mut h, &mut unit, 1, "scan", json!({"last": 1999}));
+    for _ in 0..60 {
+        h.advance(30_000);
+        unit.answer(&mut h);
+    }
+    let r = reply(&unit, 1).unwrap();
+    let why = r["failed"].as_str().unwrap();
+    assert!(
+        why.contains("after 25 minutes") && why.contains("first: "),
+        "{r}"
+    );
+    assert!(r["found"].as_u64().unwrap() > 0, "{r}");
+    assert!(r["seconds"].as_f64().unwrap() <= 25.0 * 60.0 + 30.0, "{r}");
+    // A stopped scan isn't kept as the range's values, and the plugin is free again.
+    unit.sparse = false;
+    call(&mut h, &mut unit, 2, "scan", json!({"last": 9}));
+    let r = reply(&unit, 2).unwrap();
+    assert!(r.get("changed").is_none(), "{r}");
+}
+
+#[test]
+fn a_read_of_a_stopped_scan_does_not_count_for_the_next() {
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(1000, 77);
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    h.take();
+    h.send(Event::Call {
+        call: 1,
+        service: "scan".into(),
+        data: json!({"last": 1999}),
+    });
+    // The first read (0–49) is in flight when the deadline stops the scan.
+    let frames: Vec<Vec<u8>> = h
+        .take()
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Send { data, .. } => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames.len(), 1);
+    h.send(Event::Timer { id: T_DEADLINE });
+    h.send(Event::Call {
+        call: 2,
+        service: "scan".into(),
+        data: json!({"first": 1000, "last": 1009}),
+    });
+    unit.answer(&mut h);
+    let r = reply(&unit, 1).unwrap();
+    assert!(r["failed"].as_str().unwrap().contains("first: 0"), "{r}");
+    // The old read's answer arrives now: dropped, and the new scan reads its own range.
+    let late = unit.reply(&frames[0]);
+    h.send(Event::Received {
+        conn: CONN,
+        data: late,
+    });
+    unit.answer(&mut h);
+    let r = reply(&unit, 2).unwrap();
+    assert_eq!(r["registers"][0]["address"], 1000, "{r}");
+    assert_eq!(r["registers"][0]["value"], 77, "{r}");
+}
+
+#[test]
+fn with_an_offset_a_scan_also_gives_register_numbers() {
+    // A manual that numbers registers from 1: register N is protocol address N − 1.
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(5, 42);
+    let mut h = started(json!({"host": "10.0.0.7", "offset": -1}));
+    call(&mut h, &mut unit, 1, "scan", json!({"first": 0, "last": 9}));
+    let r = reply(&unit, 1).unwrap();
+    assert_eq!(r["offset"], -1);
+    assert_eq!(r["registers"][5]["address"], 5);
+    assert_eq!(r["registers"][5]["register"], 6, "{r}");
+    // Without an offset the two are the same, and only `address` is given.
+    let mut h = started(json!({"host": "10.0.0.7"}));
+    call(&mut h, &mut unit, 2, "scan", json!({"first": 0, "last": 9}));
+    let r = reply(&unit, 2).unwrap();
+    assert!(r["registers"][5].get("register").is_none(), "{r}");
 }

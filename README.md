@@ -368,6 +368,29 @@ Reads are grouped into as few requests as the device allows and sent one at a ti
 doesn't answer is logged once ("unit 7 does not answer: the gateway got no answer from that
 unit"), and its entities turn unavailable until it does. Try it without hardware:
 `cargo run -p enbygg-plugin-modbus --example sim_systemair` simulates a VTC 700 on port 5020.
+
+**A device nobody documented?** Set only `host` (and `name`): the plugin connects and reads
+nothing, so you can explore it. Two services do that, from Developer tools → Actions or
+`POST /api/services/modbus/<service>?return_response`. Both only read, and they take turns with the
+normal polling:
+
+- `modbus.find` tries each unit address behind a gateway (`first`/`last`, default 1–247) and lists
+  the units that answer. If nothing answers, it says whether the gateway answered for them (check
+  the RS-485 wiring and the gateway's speed and parity) or nothing did. If every address answers,
+  it's a plain Modbus TCP device rather than a gateway. A search that could take over 25 minutes
+  if nothing answers (units × `timeout_ms`, doubled when polling runs in between) is refused with
+  how many units fit.
+- `modbus.scan` reads a range (`table`: holding, input, coil or discrete; `first`/`last`, default
+  0–1999; `unit` for another unit behind the same gateway) and lists every register that answered,
+  as unsigned, signed and hex. **Scan, change one thing on the device, scan again**: the second
+  answer's `changed` lists the registers that differ, which is how you find which is which. A
+  second scan that is narrower or wider compares only the registers both read. Addresses are protocol addresses (from 0); with an `offset`,
+  each result also gives its `register` number, which is what `[[plugin.register]]` takes. One
+  scan reads at most 10 000
+  registers, and a find or scan that is still going after 25 minutes answers with what it has
+  and where to go on from (`first`).
+
+With several Modbus devices, say which with `instance`: its `name`, its `host` or its id.
 - Tested against a fake Zigbee2MQTT
   (`cargo run -p enbygg-mqtt-broker --example fake_zigbee2mqtt -- 127.0.0.1:1883 user pass`),
   not yet against real hardware.

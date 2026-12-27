@@ -127,6 +127,17 @@ impl<P: Plugin> Harness<P> {
         }
     }
 
+    /// The answers to service calls so far, in order: `(call, result)`.
+    pub fn replies(&self) -> Vec<(u32, Result<Json, String>)> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Reply { call, result } => Some((*call, result.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Log and notify messages so far.
     pub fn messages(&self) -> Vec<String> {
         self.actions

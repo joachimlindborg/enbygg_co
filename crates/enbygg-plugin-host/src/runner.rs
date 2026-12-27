@@ -23,7 +23,7 @@ use enbygg_plugin::entity::{Command, EntityDesc, EntityState, Kind, StateClass};
 use enbygg_plugin::{Action, Envelope, ErrorKind, Event, Json, Level, Manifest, Tls};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -35,12 +35,30 @@ const RESTART_MIN: Duration = Duration::from_secs(5);
 const RESTART_MAX: Duration = Duration::from_secs(600);
 /// A plugin that ran this long without crashing starts the backoff ladder from the bottom.
 const STABLE: Duration = Duration::from_secs(600);
+/// How long a service call may wait for the plugin to restart before it is turned away. The
+/// caller waits [`crate::services`]' 30 minutes in all, so a job the plugin limits to 25 still
+/// ends before the caller gives up.
+pub(crate) const CALL_WAIT: Duration = Duration::from_secs(60);
 const WS_IDLE: Duration = Duration::from_secs(90);
 const WS_PONG: Duration = Duration::from_secs(30);
 
 pub(crate) enum Msg {
-    Event { generation: u64, event: Event },
-    Command { entity: String, command: Command },
+    Event {
+        generation: u64,
+        event: Event,
+    },
+    Command {
+        entity: String,
+        command: Command,
+    },
+    /// A call of one of the plugin's services, answered through `reply`.
+    Call {
+        service: String,
+        data: Json,
+        reply: oneshot::Sender<Result<Json, String>>,
+        /// When it was called, so a call that waited out a restart isn't started late.
+        sent: tokio::time::Instant,
+    },
 }
 
 enum Ent {
@@ -95,6 +113,9 @@ pub(crate) struct Runner {
     conns: HashMap<u32, Conn>,
     timers: HashMap<u32, AbortHandle>,
     requests: HashMap<u32, AbortHandle>,
+    /// Service calls the plugin has not answered yet.
+    calls: HashMap<u32, oneshot::Sender<Result<Json, String>>>,
+    next_call: u32,
     warned: HashSet<String>,
 }
 
@@ -124,6 +145,8 @@ impl Runner {
                 conns: HashMap::new(),
                 timers: HashMap::new(),
                 requests: HashMap::new(),
+                calls: HashMap::new(),
+                next_call: 0,
                 warned: HashSet::new(),
             },
             rx,
@@ -132,6 +155,13 @@ impl Runner {
 
     pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
         self.hass.mark_loaded(&self.manifest.id);
+        crate::services::offer(
+            &self.hass,
+            &self.manifest,
+            &self.instance,
+            &self.config,
+            self.tx.clone(),
+        );
         let mut backoff = RESTART_MIN;
         loop {
             self.reset_io();
@@ -179,6 +209,28 @@ impl Runner {
                 Msg::Event { generation, event } if generation == self.generation => event,
                 Msg::Event { .. } => continue,
                 Msg::Command { entity, command } => Event::Command { entity, command },
+                Msg::Call {
+                    service,
+                    data,
+                    reply,
+                    sent,
+                } => {
+                    if sent.elapsed() > CALL_WAIT {
+                        let _ = reply.send(Err(format!(
+                            "the plugin was restarting when this was called, {} s ago: call again",
+                            sent.elapsed().as_secs()
+                        )));
+                        continue;
+                    }
+                    self.next_call = self.next_call.wrapping_add(1);
+                    let call = self.next_call;
+                    self.calls.insert(call, reply);
+                    Event::Call {
+                        call,
+                        service,
+                        data,
+                    }
+                }
             };
             match &event {
                 Event::Response { request, .. } => {
@@ -223,6 +275,9 @@ impl Runner {
         }
         for (_, r) in self.requests.drain() {
             r.abort();
+        }
+        for (_, c) in self.calls.drain() {
+            let _ = c.send(Err("the plugin restarted before answering".into()));
         }
     }
 
@@ -330,6 +385,11 @@ impl Runner {
                 }
             }
             Action::Store { data } => self.save(&data),
+            Action::Reply { call, result } => {
+                if let Some(c) = self.calls.remove(&call) {
+                    let _ = c.send(result);
+                }
+            }
             Action::Log { level, message } => {
                 let who = &self.instance;
                 match level {

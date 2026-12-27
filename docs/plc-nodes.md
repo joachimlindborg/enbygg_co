@@ -246,8 +246,9 @@ Then call `plc_nodes.modbus_scan` (Developer tools → Actions, or the API) with
   address, speed). One scan runs at a time per bus; the polling of other devices goes on around
   it.
 
-Turn what you find into `register` entries next to the device (or into a profile for your model);
-the TCP plugin (`plugins/modbus`) cannot scan yet.
+Turn what you find into `register` entries next to the device (or into a profile for your model).
+For a device on Modbus TCP, or behind a TCP gateway, the Modbus plugin has the same two services,
+`modbus.find` and `modbus.scan` (see the README).
 
 ### Find the devices on a bus
 

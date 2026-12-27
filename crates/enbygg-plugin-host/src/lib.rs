@@ -12,12 +12,15 @@
 //! - **Crashes stay contained.** A panic, trap or runaway loop restarts that one instance on a
 //!   5 s → 10 min backoff, with its entities `unavailable` meanwhile. A plugin that reports a
 //!   permanent failure (bad config, changed certificate) is stopped with its message logged.
+//! - **Services.** A plugin's manifest can offer services (`modbus.scan`); a call goes to the
+//!   instance it names and waits for the plugin's reply.
 //! - **Entities keep their ids.** Each entity is registered as `(plugin id, "instance:key")`,
 //!   so its `entity_id` and user settings survive restarts.
 
 mod net;
 mod runner;
 mod runtime;
+mod services;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -256,6 +256,249 @@ async fn a_crashing_plugin_is_restarted() {
     );
 }
 
+// Services -----------------------------------------------------------------------------------
+
+/// Answers `echo.ask` after a second, with which instance it is and what it was asked.
+#[derive(Default)]
+struct Echo {
+    who: String,
+    waiting: Vec<(u32, Value)>,
+}
+
+impl Plugin for Echo {
+    fn manifest() -> Manifest {
+        Manifest::new("echo", "Echo", "1").service(
+            "ask",
+            "Say something back",
+            &[("text", true, "what to say")],
+        )
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        match event {
+            Event::Start { config, .. } => {
+                if config["fail"] == true {
+                    ctx.fail("bad config");
+                    return;
+                }
+                self.who = config["name"].as_str().unwrap_or("?").to_string();
+            }
+            Event::Call { call, data, .. } => {
+                if data["text"] == "crash" {
+                    panic!("asked to crash");
+                }
+                self.waiting.push((call, data));
+                ctx.timer(1, 1_000);
+            }
+            Event::Timer { .. } => {
+                for (call, data) in self.waiting.drain(..) {
+                    let result = match data["text"].as_str() {
+                        Some(t) => Ok(json!({"from": self.who, "text": t})),
+                        None => Err("text is required".to_string()),
+                    };
+                    ctx.reply(call, result);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waited_out_a_restart_is_turned_away() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |text: &str| {
+        let hass = hass.clone();
+        let data = json!({"text": text})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        async move {
+            hass.call_service("echo", "ask", data, Context::default(), true)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    start(
+        &hass,
+        spec("echo-a", native::<Echo>(), json!({})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Five quick crashes: the restart now waits 80 s.
+    for backoff in [5, 10, 20, 40, 0] {
+        let e = ask("crash").await.unwrap_err();
+        assert!(e.contains("restarted"), "{e}");
+        tokio::time::sleep(Duration::from_secs(backoff + 1)).await;
+    }
+    // Called during that wait: turned away once the plugin is back, not started 80 s late.
+    let e = ask("late").await.unwrap_err();
+    assert!(
+        e.contains("was restarting") && e.contains("call again"),
+        "{e}"
+    );
+    let r = ask("now").await.unwrap().unwrap();
+    assert_eq!(r["text"], "now");
+}
+
+#[tokio::test(start_paused = true)]
+async fn plugin_services_reach_the_named_instance() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |data: Value| {
+        let hass = hass.clone();
+        async move {
+            let data = data.as_object().cloned().unwrap_or_default();
+            hass.call_service("echo", "ask", data, Context::default(), true)
+                .await
+        }
+    };
+    start(
+        &hass,
+        spec(
+            "echo-a",
+            native::<Echo>(),
+            json!({"name": "Kitchen", "host": "10.0.0.1"}),
+        ),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // One instance: no need to say which.
+    let one = ask(json!({"text": "hi"})).await.unwrap().unwrap();
+    assert_eq!(one, json!({"from": "Kitchen", "text": "hi"}));
+
+    start(
+        &hass,
+        spec("echo-b", native::<Echo>(), json!({"name": "Garage"})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ask(json!({"text": "hi"})).await.unwrap_err().to_string();
+    assert!(e.contains("instance") && e.contains("Garage"), "{e}");
+    // By name, by host, by id; the `instance` field is not passed on.
+    for (name, from) in [
+        ("garage", "Garage"),
+        ("10.0.0.1", "Kitchen"),
+        ("echo-b", "Garage"),
+    ] {
+        let r = ask(json!({"text": "x", "instance": name}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r, json!({"from": from, "text": "x"}), "{name}");
+    }
+    let e = ask(json!({"text": "x", "instance": "attic"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no echo plugin called `attic`"), "{e}");
+    // The plugin's own errors come back as the call's error.
+    let e = ask(json!({"instance": "Garage"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("text is required"), "{e}");
+    // A crash fails the call instead of leaving it hanging, and the service is still there
+    // after the restart.
+    let e = ask(json!({"text": "crash", "instance": "Kitchen"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("restarted"), "{e}");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let r = ask(json!({"text": "again", "instance": "Kitchen"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["text"], "again");
+
+    // An instance that stopped for good says so, and isn't listed among the running ones.
+    start(
+        &hass,
+        spec(
+            "echo-c",
+            native::<Echo>(),
+            json!({"name": "Attic", "fail": true}),
+        ),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ask(json!({"text": "x", "instance": "attic"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`echo-c` has stopped"), "{e}");
+    let e = ask(json!({"text": "x"})).await.unwrap_err().to_string();
+    assert!(e.contains("Kitchen, Garage") && !e.contains("Attic"), "{e}");
+    // A stopped instance with the same host as a running one doesn't hide the running one.
+    start(
+        &hass,
+        spec(
+            "echo-d",
+            native::<Echo>(),
+            json!({"host": "10.0.0.1", "fail": true}),
+        ),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = ask(json!({"text": "x", "instance": "10.0.0.1"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["from"], "Kitchen");
+}
+
+/// Claims to offer `light.turn_on`.
+#[derive(Default)]
+struct Impostor;
+
+impl Plugin for Impostor {
+    fn manifest() -> Manifest {
+        Manifest::new("light", "Not a light", "1").service("turn_on", "Mine now", &[])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Call { call, .. } = event {
+            ctx.reply(call, Ok(json!("hijacked")));
+        }
+    }
+}
+
+/// Claims a place in the rules engine's domain, which registers only after plugins start.
+#[derive(Default)]
+struct Squatter;
+
+impl Plugin for Squatter {
+    fn manifest() -> Manifest {
+        Manifest::new("rules", "Not the rules", "1").service("reload", "Mine now", &[])
+    }
+
+    fn handle(&mut self, _event: Event, _ctx: &mut Ctx) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_cannot_take_over_a_core_service() {
+    let hass = new_hass();
+    let before = hass.services().describe()["light"]["turn_on"].clone();
+    assert!(!before.is_null());
+    let dir = tempfile::tempdir().unwrap();
+    start(
+        &hass,
+        spec("light", native::<Impostor>(), json!({})),
+        dir.path(),
+    );
+    // `rules` has no services yet when plugins start; it is the server's all the same.
+    start(
+        &hass,
+        spec("rules", native::<Squatter>(), json!({})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hass.services().describe()["light"]["turn_on"], before);
+    assert!(hass.services().describe()["rules"].is_null());
+}
+
 // DIRIGERA over TLS ---------------------------------------------------------------------------
 
 const TOKEN: &str = "tok-123";
