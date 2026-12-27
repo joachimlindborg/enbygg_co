@@ -28,11 +28,17 @@
 //! # unit = "°C"
 //! ```
 //!
+//! Exploring a device: `modbus.find` tries each unit address behind a gateway, and
+//! `modbus.scan` reads a range of registers to find the ones nobody documented (see
+//! [`survey`]). A `host` with no profile and no registers is enough for both.
+//!
 //! Reads are sent one at a time (an RS-485 bus has one master, and gateways mix up parallel
 //! requests). A failing read makes only its own entities unavailable, with one log line; three
 //! unanswered requests in a row reconnect. Writes go before the next read and are read back.
 
 pub use enbygg_modbus::profile;
+
+mod survey;
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -93,7 +99,15 @@ enum Job {
     Identify,
     Version(usize),
     Block(usize),
-    Write { key: String, req: Req, shown: Json },
+    Write {
+        key: String,
+        req: Req,
+        shown: Json,
+    },
+    /// A read for a running find or scan, to `unit`.
+    Survey {
+        unit: u8,
+    },
 }
 
 struct Pending {
@@ -135,6 +149,16 @@ pub struct Modbus {
     unit_down: bool,
     backoff_ms: u64,
     cycles: u64,
+    /// The poll timer is set: the cycle finished and the next one waits.
+    poll_armed: bool,
+    /// No profile and no registers: there only to be explored with find and scan.
+    explore_only: bool,
+    /// A find or scan in progress (one at a time).
+    survey: Option<survey::Survey>,
+    /// Whether the survey sends next, so polling goes on during a scan.
+    survey_turn: bool,
+    /// `unit/table` → the registers the last scan of it found, for `changed`.
+    scanned: std::collections::BTreeMap<String, std::collections::BTreeMap<u16, u16>>,
 }
 
 impl Plugin for Modbus {
@@ -168,6 +192,32 @@ impl Plugin for Modbus {
                 false,
                 "allow writes the device saves to its EEPROM",
             )
+            .service(
+                "find",
+                "Try each unit address behind the gateway to see which answer. Reads one \
+                 register per try.",
+                &[
+                    ("first", false, "first unit address (default 1)"),
+                    ("last", false, "last unit address (default 247)"),
+                    ("address", false, "the holding register to read (default 0)"),
+                ],
+            )
+            .service(
+                "scan",
+                "Read a range of the device's registers, to find the ones nobody documented. \
+                 Only reads. Run it again after changing something on the device to see which \
+                 registers changed.",
+                &[
+                    ("table", false, "holding (default), input, coil or discrete"),
+                    ("first", false, "first address (default 0)"),
+                    ("last", false, "last address (default 1999)"),
+                    (
+                        "unit",
+                        false,
+                        "another unit address behind the same gateway",
+                    ),
+                ],
+            )
     }
 
     fn handle(&mut self, event: Event, ctx: &mut Ctx) {
@@ -180,6 +230,14 @@ impl Plugin for Modbus {
                     self.stopped = true;
                     ctx.fail(e);
                     return;
+                }
+                if self.explore_only {
+                    ctx.info(format!(
+                        "nothing to read yet: set `profile` (one of: {}) or list \
+                         `[[plugin.register]]`s. Meanwhile modbus.find and modbus.scan explore \
+                         the device",
+                        profile::builtin_names()
+                    ));
                 }
                 self.backoff_ms = 1_000;
                 ctx.connect(CONN, &self.host, self.port, None);
@@ -216,6 +274,7 @@ impl Plugin for Modbus {
                 ctx.connect(CONN, &self.host, self.port, None);
             }
             Event::Timer { id: T_POLL } => {
+                self.poll_armed = false;
                 if self.connected {
                     self.queue_cycle();
                     self.pump(ctx);
@@ -223,6 +282,11 @@ impl Plugin for Modbus {
             }
             Event::Timer { id: T_TIMEOUT } => self.timed_out(ctx),
             Event::Command { entity, command } => self.command(&entity, &command, ctx),
+            Event::Call {
+                call,
+                service,
+                data,
+            } => self.call(call, &service, &data, ctx),
             _ => {}
         }
     }
@@ -271,10 +335,9 @@ impl Modbus {
             None => None,
         };
         if self.profile.is_none() && extra.is_empty() {
-            return Err(format!(
-                "nothing to read: set `profile` (one of: {}) or list `[[plugin.register]]`s",
-                profile::builtin_names()
-            ));
+            self.explore_only = true;
+            self.offset = offset.unwrap_or(0);
+            return Ok(());
         }
         let resolved = Resolved::new(self.profile.as_ref(), extra, offset, self.allow_persistent)?;
         self.offset = resolved.offset;
@@ -299,14 +362,25 @@ impl Modbus {
         }
     }
 
-    /// Send the next job if nothing is waiting for an answer.
+    /// Send the next job if nothing is waiting for an answer. A find or scan takes turns with
+    /// the polling.
     fn pump(&mut self, ctx: &mut Ctx) {
         while self.pending.is_none() && self.connected {
+            if let Some((unit, req)) = self.survey.as_ref().and_then(survey::Survey::next)
+                && (self.survey_turn || self.queue.is_empty())
+            {
+                self.survey_turn = false;
+                self.send_to(unit, Job::Survey { unit }, req, ctx);
+                return;
+            }
+            self.survey_turn = self.survey.is_some();
             let Some(job) = self.queue.pop_front() else {
-                if self.added {
+                if self.added && !self.poll_armed {
                     self.cycles += 1;
+                    self.poll_armed = true;
                     ctx.timer(T_POLL, self.poll_ms);
                 }
+                self.finish_survey(ctx);
                 return;
             };
             let req = match &job {
@@ -349,15 +423,20 @@ impl Modbus {
                     }
                 }
                 Job::Write { req, .. } => *req,
+                Job::Survey { .. } => continue,
             };
             self.send(job, req, ctx);
         }
     }
 
     fn send(&mut self, job: Job, req: Req, ctx: &mut Ctx) {
+        self.send_to(self.unit, job, req, ctx);
+    }
+
+    fn send_to(&mut self, unit: u8, job: Job, req: Req, ctx: &mut Ctx) {
         self.transaction = self.transaction.wrapping_add(1);
         let mut frame = [0u8; tcp::MAX_FRAME];
-        match tcp::encode_request(self.transaction, self.unit, &req.request(), &mut frame) {
+        match tcp::encode_request(self.transaction, unit, &req.request(), &mut frame) {
             Ok(n) => {
                 ctx.send(CONN, frame[..n].to_vec());
                 ctx.timer(T_TIMEOUT, self.timeout_ms);
@@ -402,6 +481,12 @@ impl Modbus {
 
     fn answered(&mut self, job: Job, result: Result<Response<'_>, MbError>, ctx: &mut Ctx) {
         match job {
+            Job::Survey { .. } => {
+                if let Some(s) = self.survey.as_mut() {
+                    s.heard(result);
+                }
+                self.finish_survey(ctx);
+            }
             Job::Identify => {
                 let id = self.identify().cloned();
                 let mut versions = false;
@@ -593,6 +678,9 @@ impl Modbus {
             def.name = format!("{name} {}", lower_first(&def.name));
             ctx.add_entity(entity_for(&def, &device));
         }
+        if self.explore_only {
+            return;
+        }
         ctx.info(format!(
             "{name}: {} entities in {} reads every {} s",
             self.registers.len(),
@@ -666,11 +754,74 @@ impl Modbus {
         self.pump(ctx);
     }
 
+    /// `modbus.find` and `modbus.scan`.
+    fn call(&mut self, call: u32, service: &str, data: &Json, ctx: &mut Ctx) {
+        let started = match service {
+            _ if self.survey.is_some() => Err(format!(
+                "a {} is already running on {}",
+                self.survey.as_ref().map_or("scan", survey::Survey::what),
+                self.label()
+            )),
+            _ if !self.connected => Err(format!(
+                "not connected to {}:{}; check that it is on and reachable",
+                self.host, self.port
+            )),
+            "find" => survey::Survey::find(call, data, self.timeout_ms, ctx.now_ms()),
+            "scan" => survey::Survey::scan(call, data, self.unit, ctx.now_ms()),
+            other => Err(format!("no service `{other}`")),
+        };
+        match started {
+            Ok(s) => {
+                ctx.info(format!("{}: starting a {}", self.label(), s.what()));
+                self.survey = Some(s);
+                self.survey_turn = true;
+                self.pump(ctx);
+            }
+            Err(e) => ctx.reply(call, Err(e)),
+        }
+    }
+
+    /// Answer the caller once the find or scan has nothing left to read.
+    fn finish_survey(&mut self, ctx: &mut Ctx) {
+        let Some(s) = self.survey.take_if(|s| s.is_done()) else {
+            return;
+        };
+        let mut result = s.report(&self.label(), ctx.now_ms());
+        if let (Ok(out), Some((slot, values))) = (result.as_mut(), s.scanned()) {
+            if let Some(before) = self.scanned.get(&slot) {
+                out["changed"] = serde_json::json!(enbygg_modbus::scan::compare(before, values));
+            }
+            self.scanned.insert(slot, values.clone());
+        }
+        if let Ok(out) = &result {
+            let n = out["found"]
+                .as_array()
+                .map_or_else(|| out["found"].as_u64().unwrap_or(0), |a| a.len() as u64);
+            ctx.info(format!(
+                "{}: the {} found {n} in {} s",
+                self.label(),
+                s.what(),
+                out["seconds"]
+            ));
+        }
+        ctx.reply(s.call(), result);
+    }
+
+    /// The device's name for messages: its `name`, or where it is.
+    fn label(&self) -> String {
+        self.device_name
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", self.host, self.port))
+    }
+
     fn timed_out(&mut self, ctx: &mut Ctx) {
         let Some(p) = self.pending.take() else {
             return;
         };
-        self.silent += 1;
+        // Units that don't answer are what a find is looking for: no reconnecting over them.
+        if !matches!(p.job, Job::Survey { .. }) {
+            self.silent += 1;
+        }
         self.answered(p.job, Err(MbError::Exception(Exception(NO_ANSWER))), ctx);
         if self.silent >= MAX_SILENT {
             ctx.warn(format!(
@@ -707,6 +858,18 @@ impl Modbus {
         self.queue.clear();
         ctx.cancel_timer(T_TIMEOUT);
         ctx.cancel_timer(T_POLL);
+        self.poll_armed = false;
+        if let Some(s) = self.survey.take() {
+            ctx.reply(
+                s.call(),
+                Err(format!(
+                    "lost the connection to {}:{} during the {} ({why})",
+                    self.host,
+                    self.port,
+                    s.what()
+                )),
+            );
+        }
         if self.added {
             ctx.all_unavailable();
         }

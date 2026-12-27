@@ -256,6 +256,122 @@ async fn a_crashing_plugin_is_restarted() {
     );
 }
 
+// Services -----------------------------------------------------------------------------------
+
+/// Answers `echo.ask` after a second, with which instance it is and what it was asked.
+#[derive(Default)]
+struct Echo {
+    who: String,
+    waiting: Vec<(u32, Value)>,
+}
+
+impl Plugin for Echo {
+    fn manifest() -> Manifest {
+        Manifest::new("echo", "Echo", "1").service(
+            "ask",
+            "Say something back",
+            &[("text", true, "what to say")],
+        )
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        match event {
+            Event::Start { config, .. } => {
+                self.who = config["name"].as_str().unwrap_or("?").to_string();
+            }
+            Event::Call { call, data, .. } => {
+                if data["text"] == "crash" {
+                    panic!("asked to crash");
+                }
+                self.waiting.push((call, data));
+                ctx.timer(1, 1_000);
+            }
+            Event::Timer { .. } => {
+                for (call, data) in self.waiting.drain(..) {
+                    let result = match data["text"].as_str() {
+                        Some(t) => Ok(json!({"from": self.who, "text": t})),
+                        None => Err("text is required".to_string()),
+                    };
+                    ctx.reply(call, result);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plugin_services_reach_the_named_instance() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |data: Value| {
+        let hass = hass.clone();
+        async move {
+            let data = data.as_object().cloned().unwrap_or_default();
+            hass.call_service("echo", "ask", data, Context::default(), true)
+                .await
+        }
+    };
+    start(
+        &hass,
+        spec(
+            "echo-a",
+            native::<Echo>(),
+            json!({"name": "Kitchen", "host": "10.0.0.1"}),
+        ),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // One instance: no need to say which.
+    let one = ask(json!({"text": "hi"})).await.unwrap().unwrap();
+    assert_eq!(one, json!({"from": "Kitchen", "text": "hi"}));
+
+    start(
+        &hass,
+        spec("echo-b", native::<Echo>(), json!({"name": "Garage"})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ask(json!({"text": "hi"})).await.unwrap_err().to_string();
+    assert!(e.contains("instance") && e.contains("Garage"), "{e}");
+    // By name, by host, by id; the `instance` field is not passed on.
+    for (name, from) in [
+        ("garage", "Garage"),
+        ("10.0.0.1", "Kitchen"),
+        ("echo-b", "Garage"),
+    ] {
+        let r = ask(json!({"text": "x", "instance": name}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r, json!({"from": from, "text": "x"}), "{name}");
+    }
+    let e = ask(json!({"text": "x", "instance": "attic"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no echo plugin called `attic`"), "{e}");
+    // The plugin's own errors come back as the call's error.
+    let e = ask(json!({"instance": "Garage"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("text is required"), "{e}");
+    // A crash fails the call instead of leaving it hanging, and the service is still there
+    // after the restart.
+    let e = ask(json!({"text": "crash", "instance": "Kitchen"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("restarted"), "{e}");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let r = ask(json!({"text": "again", "instance": "Kitchen"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["text"], "again");
+}
+
 // DIRIGERA over TLS ---------------------------------------------------------------------------
 
 const TOKEN: &str = "tok-123";

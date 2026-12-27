@@ -1,9 +1,10 @@
 //! The enbygg plugin SDK.
 //!
 //! A plugin is a state machine: the host hands it an [`Event`] (started, bytes arrived, an HTTP
-//! reply, a timer fired, a user command), and the plugin answers by queueing [`Action`]s on the
-//! [`Ctx`] (add an entity, publish a state, open a connection, send bytes, set a timer). The
-//! plugin never does I/O itself. That one design choice buys three things:
+//! reply, a timer fired, a user command, a service call), and the plugin answers by queueing
+//! [`Action`]s on the [`Ctx`] (add an entity, publish a state, open a connection, send bytes, set
+//! a timer, reply to a call). The plugin never does I/O itself. That one design choice buys three
+//! things:
 //!
 //! - **The same code runs everywhere.** Compiled into enbygg, compiled to WebAssembly and run
 //!   sandboxed, or driven by a test, with no changes.
@@ -67,6 +68,10 @@ pub struct Manifest {
     /// The instance config keys it understands, for documentation and error messages.
     #[serde(default)]
     pub config: Vec<ConfigKey>,
+    /// Services it offers, called as `<id>.<name>` (`modbus.scan`). A call arrives as
+    /// [`Event::Call`] and is answered with [`Ctx::reply`].
+    #[serde(default)]
+    pub services: Vec<ServiceDesc>,
 }
 
 impl Manifest {
@@ -79,6 +84,7 @@ impl Manifest {
             network: Vec::new(),
             domains: Vec::new(),
             config: Vec::new(),
+            services: Vec::new(),
         }
     }
 
@@ -105,6 +111,33 @@ impl Manifest {
         });
         self
     }
+
+    /// Offer a service, `<id>.<name>`. `fields` are `(name, required, help)`. The host adds an
+    /// `instance` field for choosing among several instances of the plugin.
+    pub fn service(mut self, name: &str, description: &str, fields: &[(&str, bool, &str)]) -> Self {
+        self.services.push(ServiceDesc {
+            name: name.into(),
+            description: description.into(),
+            fields: fields
+                .iter()
+                .map(|(key, required, help)| ConfigKey {
+                    key: (*key).into(),
+                    required: *required,
+                    help: (*help).into(),
+                })
+                .collect(),
+        });
+        self
+    }
+}
+
+/// A service a plugin offers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceDesc {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub fields: Vec<ConfigKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +184,14 @@ pub enum Event {
     Response {
         request: u32,
         result: Result<Response, NetError>,
+    },
+    /// Someone called one of the plugin's [`Manifest::services`]. Answer it with
+    /// [`Ctx::reply`] and the same `call`, now or after later events; a call left unanswered
+    /// times out for the caller.
+    Call {
+        call: u32,
+        service: String,
+        data: Json,
     },
 }
 
@@ -393,6 +434,11 @@ pub enum Action {
     Fail {
         message: String,
     },
+    /// The answer to [`Event::Call`]: data for the caller, or what went wrong.
+    Reply {
+        call: u32,
+        result: Result<Json, String>,
+    },
 }
 
 /// What the plugin gets in each [`Plugin::handle`] call: the time, and where to queue actions.
@@ -583,6 +629,11 @@ impl Ctx {
             message: message.into(),
         });
     }
+
+    /// Answer a service call.
+    pub fn reply(&mut self, call: u32, result: Result<Json, String>) {
+        self.push(Action::Reply { call, result });
+    }
 }
 
 /// What the host sends to a WebAssembly plugin per call.
@@ -701,6 +752,40 @@ mod tests {
         let back: Event =
             serde_json::from_value(serde_json::to_value(&r).unwrap_or_default()).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn service_calls_and_replies_are_json() {
+        let m = Manifest::new("modbus", "Modbus", "1").service(
+            "scan",
+            "Read a range",
+            &[("first", false, "first address")],
+        );
+        let back: Manifest =
+            serde_json::from_value(serde_json::to_value(&m).unwrap_or_default()).unwrap();
+        assert_eq!(back.services[0].fields[0].key, "first");
+        // Manifests from before services still read.
+        let old: Manifest =
+            serde_json::from_value(json!({"id": "p1", "name": "P1", "version": "1"})).unwrap();
+        assert!(old.services.is_empty());
+
+        let call = Event::Call {
+            call: 3,
+            service: "scan".into(),
+            data: json!({"first": 0}),
+        };
+        assert_eq!(
+            serde_json::to_value(&call).unwrap_or_default(),
+            json!({"type": "call", "call": 3, "service": "scan", "data": {"first": 0}})
+        );
+        let reply = Action::Reply {
+            call: 3,
+            result: Err("busy".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap_or_default(),
+            json!({"type": "reply", "call": 3, "result": {"Err": "busy"}})
+        );
     }
 
     #[test]

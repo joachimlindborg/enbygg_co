@@ -197,6 +197,13 @@ What to notice:
   A changed certificate is an error, never a silent accept.
 - **Something the user must do** (press the button on the bridge) is `ctx.notify(..)`: it shows in
   the log and as an `enbygg_plugin_notice` event.
+- **Services** for things that aren't an entity (search the bus, scan a device, pair again):
+  declare them with `Manifest::service(name, description, fields)` and they're callable as
+  `<plugin id>.<name>`. A call arrives as `Event::Call { call, service, data }`; answer with
+  `ctx.reply(call, Ok(json))` or `Err(message)`, right away or many events later. The host
+  routes each call to the instance it names (`instance`: its `name`, `host` or id, or the only
+  one), fails it if the plugin restarts first, and gives up after 30 minutes. One long job at a
+  time is easiest: turn a second call away with an error that says what is running.
 
 ## 3. Tests
 
@@ -290,6 +297,7 @@ unavailable meanwhile. The host's tests also run the built `.wasm` files when th
 - [ ] The manifest lists every `host:port` the plugin uses, and every config key with help text.
 - [ ] Stable entity keys; typed entities with device class, unit and state class.
 - [ ] Lost contact: unavailable once, one warning, retries, "in contact again".
+- [ ] Every service call gets exactly one reply, also when the connection drops mid-way.
 - [ ] Configuration mistakes fail with a message that says what to change.
 - [ ] Secrets only in `ctx.store`, never in logs.
 - [ ] Tests with recorded device replies; `cargo clippy -- -D warnings` clean, also for
