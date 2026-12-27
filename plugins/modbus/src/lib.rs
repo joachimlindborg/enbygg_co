@@ -365,6 +365,10 @@ impl Modbus {
     /// Send the next job if nothing is waiting for an answer. A find or scan takes turns with
     /// the polling.
     fn pump(&mut self, ctx: &mut Ctx) {
+        if let Some(s) = self.survey.as_mut() {
+            s.expire(ctx.now_ms());
+            self.finish_survey(ctx);
+        }
         while self.pending.is_none() && self.connected {
             // The cycle is done once the queue runs dry, whether a survey read goes next or not.
             if self.queue.is_empty() && self.added && !self.poll_armed {

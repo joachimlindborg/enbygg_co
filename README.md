@@ -385,7 +385,8 @@ normal polling:
   as unsigned, signed and hex. **Scan, change one thing on the device, scan again**: the second
   answer's `changed` lists the registers that differ, which is how you find which is which. A
   narrower second scan compares only the registers both read. One scan reads at most 10 000
-  registers.
+  registers, and a find or scan that is still going after 25 minutes answers with what it has
+  and where to go on from (`first`).
 
 With several Modbus devices, say which with `instance`: its `name`, its `host` or its id.
 - Tested against a fake Zigbee2MQTT

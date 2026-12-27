@@ -25,6 +25,8 @@ struct FakeUnit {
     any_unit: bool,
     /// Requests to other units get no answer at all (a gateway that stays quiet).
     quiet_others: bool,
+    /// Only single reads of every tenth register are answered; the rest get silence.
+    sparse: bool,
     /// The plugin's answers to service calls.
     replies: Vec<(u32, Result<serde_json::Value, String>)>,
 }
@@ -59,6 +61,7 @@ impl FakeUnit {
             limit: None,
             any_unit: false,
             quiet_others: false,
+            sparse: false,
             replies: Vec::new(),
         }
     }
@@ -82,6 +85,14 @@ impl FakeUnit {
             }
             for frame in sent {
                 if self.quiet_others && tcp::parse(&frame).is_ok_and(|f| f.unit != self.unit) {
+                    continue;
+                }
+                if self.sparse
+                    && !matches!(
+                        tcp::parse(&frame).map(|f| pdu::parse_request(f.pdu)),
+                        Ok(Ok(ServerRequest::Read { address, count: 1, .. })) if address % 10 == 0
+                    )
+                {
                     continue;
                 }
                 let reply = self.reply(&frame);
@@ -678,4 +689,31 @@ fn a_scan_reads_at_most_ten_thousand_registers() {
         e.contains("20001 registers") && e.contains("at most 10000"),
         "{e}"
     );
+}
+
+#[test]
+fn a_slow_scan_answers_at_the_deadline_with_what_it_has() {
+    // Answers only every tenth register, read on its own, and is silent otherwise: the silent
+    // runs never reach the scan's give-up count, so only the deadline ends it in time.
+    let mut unit = FakeUnit::vtc700();
+    unit.sparse = true;
+    let mut h = started(json!({"host": "10.0.0.7", "timeout_ms": 30_000}));
+    call(&mut h, &mut unit, 1, "scan", json!({"last": 1999}));
+    for _ in 0..60 {
+        h.advance(30_000);
+        unit.answer(&mut h);
+    }
+    let r = reply(&unit, 1).unwrap();
+    let why = r["failed"].as_str().unwrap();
+    assert!(
+        why.contains("after 25 minutes") && why.contains("first: "),
+        "{r}"
+    );
+    assert!(r["found"].as_u64().unwrap() > 0, "{r}");
+    assert!(r["seconds"].as_f64().unwrap() <= 25.0 * 60.0 + 30.0, "{r}");
+    // A stopped scan isn't kept as the range's values, and the plugin is free again.
+    unit.sparse = false;
+    call(&mut h, &mut unit, 2, "scan", json!({"last": 9}));
+    let r = reply(&unit, 2).unwrap();
+    assert!(r.get("changed").is_none(), "{r}");
 }

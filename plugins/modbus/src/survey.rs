@@ -25,6 +25,9 @@ const DEFAULT_BLOCK: u16 = 50;
 /// The longest a find may take if no unit answers, polling in between included: below the 30
 /// minutes the host waits for a reply.
 const MAX_FIND_MS: u64 = 25 * 60_000;
+/// However it goes, a find or scan answers within this long, with what it found so far: the
+/// host waits 30 minutes for a reply, and a call it gave up on would block the next one.
+pub(crate) const DEADLINE_MS: i64 = 25 * 60_000;
 /// The most registers one scan reads. A device that refuses every block costs about 1.2 reads
 /// per register (the block, its pieces, then each register), so 10 000 registers is about 12 000
 /// reads: 20 minutes at 100 ms a read on a slow RS-485 gateway.
@@ -53,6 +56,8 @@ pub(crate) struct Survey {
     call: u32,
     started_ms: i64,
     kind: Kind,
+    /// Stopped at the deadline, with where to go on from.
+    stopped: Option<String>,
 }
 
 impl Survey {
@@ -88,6 +93,7 @@ impl Survey {
         Ok(Self {
             call,
             started_ms: now_ms,
+            stopped: None,
             kind: Kind::Find {
                 next: first,
                 last,
@@ -126,6 +132,7 @@ impl Survey {
         Ok(Self {
             call,
             started_ms: now_ms,
+            stopped: None,
             kind: Kind::Scan {
                 unit,
                 first,
@@ -148,6 +155,9 @@ impl Survey {
 
     /// The next read: the unit to send it to, and the request.
     pub(crate) fn next(&self) -> Option<(u8, Req)> {
+        if self.stopped.is_some() {
+            return None;
+        }
         match &self.kind {
             Kind::Find {
                 next,
@@ -224,6 +234,26 @@ impl Survey {
         }
     }
 
+    /// Stop at the deadline, noting where a next call can go on from.
+    pub(crate) fn expire(&mut self, now_ms: i64) {
+        if self.stopped.is_some() || now_ms - self.started_ms < DEADLINE_MS {
+            return;
+        }
+        let Some((unit, Req::Read { address, .. })) = self.next() else {
+            return;
+        };
+        let minutes = DEADLINE_MS / 60_000;
+        self.stopped = Some(match self.kind {
+            Kind::Find { .. } => format!(
+                "stopped after {minutes} minutes, before unit {unit}: go on with `first: {unit}`"
+            ),
+            Kind::Scan { .. } => format!(
+                "stopped after {minutes} minutes, at address {address}: go on with \
+                 `first: {address}`"
+            ),
+        });
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         self.next().is_none()
     }
@@ -237,7 +267,7 @@ impl Survey {
                 first,
                 last,
                 scan,
-            } if scan.failed().is_none() => Some((
+            } if scan.failed().is_none() && self.stopped.is_none() => Some((
                 format!("{unit}/{}", enbygg_modbus::scan::table_name(scan.table())),
                 *first..=*last,
                 scan.values(),
@@ -281,7 +311,7 @@ impl Survey {
                 } else {
                     None
                 };
-                if let Some(h) = hint {
+                if let Some(h) = self.stopped.clone().or(hint) {
                     out["hint"] = json!(h);
                 }
                 Ok(out)
@@ -291,6 +321,9 @@ impl Survey {
                 out["device"] = json!(device);
                 out["unit"] = json!(unit);
                 out["seconds"] = json!(seconds);
+                if let Some(why) = &self.stopped {
+                    out["failed"] = json!(why);
+                }
                 Ok(out)
             }
         }
