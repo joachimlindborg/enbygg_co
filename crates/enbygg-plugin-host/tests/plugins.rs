@@ -982,3 +982,53 @@ async fn zigbee2mqtt_wasm_reads_the_device_list() {
     assert_eq!(wasm.manifest().id, "zigbee2mqtt");
     zigbee2mqtt_scenario(Arc::new(wasm)).await;
 }
+
+// Removing entities ----------------------------------------------------------------------------
+
+/// Removes `old` at start, an entity it never added in this run.
+#[derive(Default)]
+struct Tidy;
+
+impl Plugin for Tidy {
+    fn manifest() -> Manifest {
+        Manifest::new("tidy", "Tidy", "1").domains(&["sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Start { .. } = event {
+            ctx.remove_entity("old");
+            ctx.add_entity(entity::sensor("new", "Thing"));
+            ctx.set_number("new", Some(1.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_can_remove_an_entry_an_earlier_run_left() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    // An earlier version made `old` with the name the new entity wants.
+    let old = enbygg_core::registry::NewEntry {
+        platform: "tidy".into(),
+        unique_id: "tidy-a:old".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", old, "thing", |_| false)
+        .unwrap();
+    start(
+        &hass,
+        spec("tidy-a", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id == "tidy-a:old")
+            .is_empty()
+    );
+}
