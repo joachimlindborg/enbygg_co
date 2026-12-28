@@ -8,6 +8,8 @@ After=network-online.target time-sync.target
 [Service]
 User=enbygg
 Group=enbygg
+# Serial ports (a Z-Wave stick: /dev/ttyACM0, /dev/serial/by-id/…) belong to dialout.
+SupplementaryGroups=dialout
 StateDirectory=enbygg
 WorkingDirectory=/var/lib/enbygg
 ExecStart=/opt/enbygg/enbygg --config /var/lib/enbygg/config --frontend /opt/enbygg/hass_frontend
