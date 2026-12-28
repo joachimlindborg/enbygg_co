@@ -1056,3 +1056,159 @@ fn unknown_measurement_types_get_a_unit_from_their_name() {
         }
     ));
 }
+
+#[test]
+fn energy_does_not_go_down_after_a_restart_whatever_the_first_reply() {
+    let (mut h, _) = started();
+    for _ in 0..(5 * 12) {
+        h.advance(300_000);
+        serve(&mut h);
+    }
+    let heat = format!("{TRACK_HEAT}:energy_kWH");
+    let before = h.number(&heat).unwrap();
+    let stored = h.stored.clone().unwrap();
+    // What was shown is kept, the recent (not yet settled) hours included.
+    assert_eq!(stored["energy"][&heat]["shown"].as_f64(), Some(before));
+    assert!(stored["energy"][&heat]["total"].as_f64().unwrap() < before);
+
+    // The first energy reply after the restart has nothing (204), or a 404.
+    for status in [204, 404] {
+        let mut again = H::new();
+        again.now_ms = h.now_ms;
+        again.stored = Some(stored.clone());
+        again.start(json!({"use": "ngenic", "token": TOKEN}));
+        serve_with(&mut again, |p| {
+            if p.contains("&period=PT1H") {
+                (status, Value::Null)
+            } else {
+                api(p)
+            }
+        });
+        assert_eq!(again.number(&heat), Some(before), "HTTP {status}");
+    }
+}
+
+#[test]
+fn a_400_for_a_measurement_with_values_makes_it_unavailable_not_dead() {
+    let (mut h, _) = started();
+    let power = format!("{TRACK_EL}:power_kW");
+    let energy = format!("{TRACK_EL}:energy_kWH");
+    assert_eq!(h.number(&power), Some(10.9));
+    let refusing = |p: &str| {
+        if p.contains(&format!("{TRACK_EL}/latest?type=power_kW"))
+            || p.contains(&format!("{TRACK_EL}?type=energy_kWH"))
+        {
+            (400, json!("Bad request"))
+        } else {
+            api(p)
+        }
+    };
+    h.advance(300_000);
+    serve_with(&mut h, refusing);
+    assert_eq!(h.state(&power), None, "unavailable, not frozen");
+    assert_eq!(h.state(&energy), None);
+    // Still asked, and back with the next good reply.
+    h.advance(300_000);
+    let reqs = serve(&mut h);
+    assert!(
+        reqs.iter()
+            .any(|r| r.url.contains(&format!("{TRACK_EL}/latest?type=power_kW")))
+    );
+    assert_eq!(h.number(&power), Some(10.9));
+    assert!(h.number(&energy).unwrap() > 0.0);
+}
+
+#[test]
+fn a_refused_type_without_values_is_asked_again_after_rediscovery() {
+    let asked = |reqs: &[HttpRequest]| {
+        reqs.iter()
+            .filter(|r| r.url.contains(&format!("{TRACK_EL}/latest?type=power_kW")))
+            .count()
+    };
+    // A Track whose power the API refuses from the start: dead until the next discovery.
+    let refusing = |p: &str| {
+        if p.contains(&format!("{TRACK_EL}/latest?type=power_kW")) {
+            (400, json!("not supported"))
+        } else {
+            api(p)
+        }
+    };
+    let mut h = H::new();
+    h.start(json!({"use": "ngenic", "token": TOKEN}));
+    serve_with(&mut h, refusing);
+    h.advance(300_000);
+    assert_eq!(asked(&serve(&mut h)), 0);
+    let mut later = Vec::new();
+    for _ in 0..(6 * 12) {
+        h.advance(300_000);
+        later.extend(serve(&mut h));
+    }
+    assert!(asked(&later) > 0);
+    assert_eq!(h.number(&format!("{TRACK_EL}:power_kW")), Some(10.9));
+}
+
+#[test]
+fn a_passing_403_on_a_nodes_types_keeps_them() {
+    let (mut h, _) = started();
+    let types = format!("{SENSOR}/types");
+    let mut last = Vec::new();
+    // Through a rediscovery where the sensor's types answer 403.
+    for _ in 0..(6 * 12 + 1) {
+        h.advance(300_000);
+        last = serve_with(&mut h, |p| {
+            if p.ends_with(&types) {
+                (403, Value::Null)
+            } else {
+                api(p)
+            }
+        });
+    }
+    assert!(last.iter().any(|r| {
+        r.url
+            .contains(&format!("{SENSOR}/latest?type=temperature_C"))
+    }));
+    assert_eq!(h.number(&format!("{SENSOR}:temperature_C")), Some(21.875));
+}
+
+#[test]
+fn with_no_tune_chosen_it_warns_once_and_looks_again_next_interval() {
+    let (mut h, reqs) = run(
+        json!({"token": TOKEN, "tunes": ["00000000-0000-4000-8000-000000000000"]}),
+        api,
+    );
+    assert_eq!(reqs.len(), 1);
+    assert!(log_has(&h, "none of the Tune systems in `tunes`"));
+    assert!(!log_has(&h, "reachable again"), "{}", log(&h));
+    assert_eq!(h.timers.get(&1).copied(), Some(h.now_ms + 300_000));
+    // The next round lists the account again, not a poll of nothing six hours later.
+    h.advance(300_000);
+    let next = serve(&mut h);
+    assert!(next[0].url.ends_with("/tunes?page=0&pageSize=100"));
+}
+
+#[test]
+fn paging_stops_when_a_page_brings_nothing_new() {
+    let mut many: Vec<String> = (0..99)
+        .map(|i| format!("{i:08x}-0000-4000-8000-000000000000"))
+        .collect();
+    many.push(TUNE.to_string());
+    // An API that ignores `page`: always the same full page.
+    let same = move |p: &str| {
+        let q = p.strip_prefix(API).unwrap_or(p);
+        if q.starts_with("/tunes?page=") {
+            (
+                200,
+                Value::Array(many.iter().map(|id| json!({"tuneUuid": id})).collect()),
+            )
+        } else {
+            api(p)
+        }
+    };
+    let (h, reqs) = run(json!({"token": TOKEN, "tunes": [TUNE]}), same);
+    let pages = reqs
+        .iter()
+        .filter(|r| r.url.contains("/tunes?page="))
+        .count();
+    assert_eq!(pages, 2);
+    assert!(log(&h).contains("100 Tune systems, 1 used"));
+}

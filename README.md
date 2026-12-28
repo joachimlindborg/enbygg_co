@@ -245,7 +245,7 @@ token = "…"          # personal access token
 An account can reach any number of Tune systems. To choose, list what the token can see:
 
 ```text
-$ enbygg list ngenic                  # uses the token in enbygg.toml; or add token=…
+$ enbygg list ngenic                  # uses the token in enbygg.toml
 Ngenic account: 2 Tune systems, 2 used ([x])
 [x] Villa Rosebud  f453152b-98d9-e611-80c3-0123456789ab  online
     [x] Ngenic gateway  f253152b-…  no measurements
