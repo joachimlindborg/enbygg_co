@@ -427,8 +427,9 @@ send each change at once over a WebSocket. Add one `[[plugin]]` per Shelly.
 
 ### Z-Wave (`use = "zwave"`)
 
-Z-Wave devices through a Z-Wave USB stick (a 500 or 700/800 series controller: Aeotec Z-Stick,
-Zooz, UZB, …), with enbygg's own Z-Wave implementation: no Z-Wave JS, no Node.js.
+Z-Wave devices through a Z-Wave USB stick, with enbygg's own Z-Wave implementation: no Z-Wave
+JS, no Node.js. Tested with an Aeotec Z-Stick Gen5 (500 series); 700 and 800 series sticks use
+the same Serial API functions, but have not been tried yet.
 
 ```toml
 [[plugin]]
