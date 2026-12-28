@@ -23,6 +23,7 @@ mod net;
 mod probe;
 mod runner;
 mod runtime;
+mod serial;
 mod services;
 
 use std::path::Path;

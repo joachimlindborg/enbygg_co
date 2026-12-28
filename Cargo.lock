@@ -225,6 +225,7 @@ dependencies = [
  "enbygg-plugin-p1",
  "enbygg-plugin-shelly",
  "enbygg-plugin-zigbee2mqtt",
+ "enbygg-plugin-zwave",
  "enbygg-rules",
  "enbygg-rules-dsl",
  "serde",
@@ -397,6 +398,7 @@ dependencies = [
  "hyper-util",
  "parking_lot",
  "rcgen",
+ "rustix",
  "rustls",
  "serde_json",
  "sha2",
@@ -479,6 +481,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "enbygg-plugin-zwave"
+version = "0.1.0"
+dependencies = [
+ "enbygg-plugin",
+ "enbygg-zwave",
+ "serde_json",
+]
+
+[[package]]
 name = "enbygg-rules"
 version = "0.1.0"
 dependencies = [
@@ -508,6 +519,10 @@ dependencies = [
  "enbygg-rules-dsl",
  "serde_json",
 ]
+
+[[package]]
+name = "enbygg-zwave"
+version = "0.1.0"
 
 [[package]]
 name = "equivalent"

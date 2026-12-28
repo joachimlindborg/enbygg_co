@@ -21,12 +21,13 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Which enbygg crates each crate may depend on. Arrows point down the layers only.
-PROTOCOLS = {"enbygg-mqtt", "enbygg-modbus"}
+PROTOCOLS = {"enbygg-mqtt", "enbygg-modbus", "enbygg-zwave"}
 ALLOWED = {
     "enbygg-ids": set(),
     "enbygg-plugin": set(),
     "enbygg-mqtt": set(),
     "enbygg-modbus": set(),
+    "enbygg-zwave": set(),
     "enbygg-core": {"enbygg-ids"},
     "enbygg-history": {"enbygg-core"},
     "enbygg-ha-api": {"enbygg-core", "enbygg-history"},
@@ -52,6 +53,7 @@ PURE = [
     ("enbygg-plugin", []),
     ("enbygg-mqtt", []),
     ("enbygg-modbus", []),
+    ("enbygg-zwave", []),
     ("enbygg-rules", ["--no-default-features"]),
     ("enbygg-rules-dsl", []),
     ("enbygg-rules-wasm", []),
