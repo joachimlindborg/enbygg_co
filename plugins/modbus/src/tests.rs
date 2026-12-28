@@ -33,6 +33,8 @@ struct FakeUnit {
     broken: Vec<u16>,
     /// Every remove_entity the plugin sent.
     removed: Vec<String>,
+    /// Answers for the model register (address 500) in turn, before `holding`'s.
+    model_reads: std::collections::VecDeque<u16>,
 }
 
 impl FakeUnit {
@@ -69,6 +71,7 @@ impl FakeUnit {
             replies: Vec::new(),
             broken: Vec::new(),
             removed: Vec::new(),
+            model_reads: Default::default(),
         }
     }
 
@@ -128,12 +131,19 @@ impl FakeUnit {
                 {
                     pdu::encode_exception(func, Exception::ILLEGAL_DATA_ADDRESS, &mut out).unwrap()
                 }
-                Ok(ServerRequest::Read { address, count, .. }) => pdu::encode_registers(
-                    func,
-                    (address..address + count).map(|a| *self.holding.get(&a).unwrap_or(&0)),
-                    &mut out,
-                )
-                .unwrap(),
+                Ok(ServerRequest::Read { address, count, .. }) => {
+                    let model = if (address..address + count).contains(&500) {
+                        self.model_reads.pop_front()
+                    } else {
+                        None
+                    };
+                    let value = |a: u16| match model {
+                        Some(v) if a == 500 => v,
+                        _ => *self.holding.get(&a).unwrap_or(&0),
+                    };
+                    pdu::encode_registers(func, (address..address + count).map(value), &mut out)
+                        .unwrap()
+                }
                 Ok(ServerRequest::WriteRegister { address, value }) => {
                     self.writes.push((address, value));
                     self.holding.insert(address, value);
@@ -407,12 +417,19 @@ fn a_model_read_that_fails_is_tried_again_and_then_adds_the_models_registers() {
     assert_eq!(warned(&unit), 1);
     assert!(!h.entities.contains_key("defrost_state"));
 
-    // It answers: the VTC's registers come, the rotor's are removed, polling goes on.
+    // It answers, once: not trusted yet. The next cycle reads the same, so the VTC's
+    // registers come, the rotor's are removed, and polling goes on.
     unit.broken.clear();
     unit.holding.insert(650, 1);
     h.advance(10_000);
     unit.answer(&mut h);
+    assert!(!h.entities.contains_key("defrost_state"));
+    h.advance(10_000);
+    unit.answer(&mut h);
     assert!(h.entities.contains_key("defrost_state"));
+    // Named like the entities that came before the model was known.
+    let prefix = |key: &str| h.entities[key].name.split(' ').next().map(str::to_string);
+    assert_eq!(prefix("defrost_state"), prefix("supply_temperature"));
     assert!(unit.removed.contains(&"rotor_state".to_string()));
     assert_eq!(
         h.entities["defrost_state"]
@@ -427,6 +444,24 @@ fn a_model_read_that_fails_is_tried_again_and_then_adds_the_models_registers() {
     unit.answer(&mut h);
     assert!(text(&h, "defrost_state").is_some());
     assert_eq!(h.number("supply_temperature"), Some(18.2));
+}
+
+#[test]
+fn a_model_counts_only_when_it_reads_the_same_twice() {
+    // A unit that answers zeros for a moment at start: 0 is a VR 400 in the profile.
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(500, 5);
+    unit.model_reads = [0].into();
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    // 0 then 5 then 5: a VTC 700, and nothing of the VR 400's was added or removed for it.
+    assert!(h.entities.contains_key("defrost_state"));
+    assert!(!h.entities.contains_key("rotor_state"));
+    assert!(
+        !unit.log.iter().any(|l| l.contains("VR 400")),
+        "{:?}",
+        unit.log
+    );
 }
 
 #[test]

@@ -49,11 +49,10 @@ fn page(path: &str, note: Option<&str>) -> Response {
         )
             .into_response(),
         Found::Moved(to) => Redirect::permanent(&to).into_response(),
+        // The address isn't repeated in the note, so a link can't put words in the guide.
         Found::NotFound => match enbygg_docs::find(
             "guide/",
-            Some(&format!(
-                "There is no page at /docs/{path}. Here is the start of the guide."
-            )),
+            Some("There is no page at that address. Here is the start of the guide."),
         ) {
             Found::Page(html) => (StatusCode::NOT_FOUND, Html(html)).into_response(),
             _ => (StatusCode::NOT_FOUND, "404: Not Found").into_response(),
@@ -153,6 +152,20 @@ mod tests {
         let t = text(r).await;
         assert!(!t.contains("password was reset"), "{t}");
         assert!(!t.contains(" log in at"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_doesnt_repeat_the_address() {
+        let r = doc(
+            Path("Your account is locked, call 555-0100".into()),
+            Query(HashMap::new()),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let t = text(r).await;
+        assert!(t.contains("There is no page at that address"), "{t}");
+        assert!(!t.contains("locked"), "{t}");
+        assert!(!t.contains("555"), "{t}");
     }
 
     #[tokio::test]

@@ -881,18 +881,82 @@ async fn a_model_the_profile_doesnt_name_removes_nothing_and_a_wrong_one_is_put_
             .filter(|e| e.unique_id.ends_with(&format!(":{key}")))
             .len()
     };
-    // A VTC 700: its defrosting, no rotor.
-    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(5));
+    let values = |devs: &mut Vec<_>, raw: i64| {
+        crate::modbus::apply_values(&hass, devs, "stamplc", &hello, &model(raw))
+    };
+    // A VTC 700: its defrosting, no rotor, and the node's program is told about it.
+    assert!(values(&mut devs, 5));
     assert_eq!(ids(&hass, "defrost_state"), 1);
     assert_eq!(ids(&hass, "rotor_state"), 0);
+    assert!(devs[0].entity_ids.contains_key("defrost_state"));
     // A value the profile doesn't name (a bad reading, or an unknown firmware): nothing goes.
-    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(99));
+    assert!(!values(&mut devs, 99));
     assert_eq!(ids(&hass, "defrost_state"), 1);
-    // A wrong named reading, then the right one again: the VTC's entity comes back.
-    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(1));
-    assert_eq!(ids(&hass, "defrost_state"), 0);
-    assert_eq!(ids(&hass, "defrost_state_vr"), 1);
-    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(5));
+    // One wrong named reading between right ones changes nothing.
+    assert!(!values(&mut devs, 1));
+    assert!(!values(&mut devs, 5));
     assert_eq!(ids(&hass, "defrost_state"), 1);
     assert_eq!(ids(&hass, "defrost_state_vr"), 0);
+    // Two in a row do: the VR's entity comes, the VTC's goes.
+    assert!(!values(&mut devs, 1));
+    assert!(values(&mut devs, 1));
+    assert_eq!(ids(&hass, "defrost_state"), 0);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 1);
+    assert!(devs[0].entity_ids.contains_key("defrost_state_vr"));
+    assert!(!devs[0].entity_ids.contains_key("defrost_state"));
+    // The user renames the VR's entity. Back to a VTC: it stays, unavailable, with its name.
+    let vr = hass
+        .entities()
+        .filter(|e| e.unique_id.ends_with(":defrost_state_vr"))[0]
+        .entity_id
+        .to_string();
+    let patch = enbygg_core::registry::EntityPatch {
+        name: Some(Some("VR defrost".into())),
+        ..Default::default()
+    };
+    hass.entities().update(&vr, patch).unwrap();
+    values(&mut devs, 5);
+    assert!(values(&mut devs, 5));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 1);
+    assert_eq!(state(&hass, &vr).as_deref(), Some("unavailable"));
+    assert_eq!(
+        hass.entities().get(&vr).and_then(|e| e.name),
+        Some("VR defrost".into())
+    );
+}
+
+#[tokio::test]
+async fn a_unit_that_answered_before_gives_its_models_entities_to_the_program_at_once() {
+    let hass = Hass::new(CoreConfig::default());
+    let devices = || {
+        crate::modbus::devices(&[json!({
+            "node": "StamPLC",
+            "name": "Ventilation",
+            "profile": "systemair-residential",
+        })])
+        .unwrap()
+    };
+    let hello = json!({"name": "StamPLC"});
+    let vtc = json!({"devices": {"ventilation": {"online": true, "values": {
+        enbygg_plc_node::bus::MODEL_KEY: 5,
+    }}}});
+    let mut devs = crate::modbus::add_entities(&hass, &std::sync::Weak::new(), devices());
+    assert!(!devs[0].entity_ids.contains_key("defrost_state"));
+    assert!(crate::modbus::apply_values(
+        &hass, &mut devs, "stamplc", &hello, &vtc
+    ));
+    let first = devs[0].entity_ids.clone();
+    // The next start: the entry an earlier run made is in the node's message from the start,
+    // so the message the node keeps doesn't change when the model is read again.
+    drop(devs);
+    for s in hass.states().all() {
+        hass.states()
+            .remove(s.entity_id.as_str(), Default::default());
+    }
+    let mut devs = crate::modbus::add_entities(&hass, &std::sync::Weak::new(), devices());
+    assert_eq!(devs[0].entity_ids, first);
+    assert!(!crate::modbus::apply_values(
+        &hass, &mut devs, "stamplc", &hello, &vtc
+    ));
 }

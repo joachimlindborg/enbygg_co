@@ -30,6 +30,8 @@ These are wanted, and missing for now:
 - **The phone app's own notifications and phone sensors.** Use [ntfy](plugins/ntfy.md) for
   notifications meanwhile.
 - **Several dashboards**, and custom cards.
+- **Opening the interface without a connection.** enbygg keeps no offline copy in the browser,
+  so you always get the files of the version that runs.
 - **Backups from the interface.** See [Backups and upgrades](backups.md) for doing it from the
   command line.
 - **Covers, locks, thermostats and colour** for lights, in the plugins that have them.

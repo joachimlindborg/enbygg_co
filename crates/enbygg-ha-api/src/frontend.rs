@@ -1,7 +1,7 @@
 //! Serving the official HA frontend from a `hass_frontend` directory (the
 //! `home-assistant-frontend` package matching the pinned HA version).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -49,6 +49,9 @@ pub struct Frontend {
     /// done the first time each is asked for: `dir/name` → the changed file, or `None` when it
     /// needs no change and is served as it is.
     patched: Mutex<HashMap<String, Option<Patched>>>,
+    /// The scripts that exist (`dir/name`), listed at start: only these are looked at and
+    /// kept, so asking for made-up names fills no memory.
+    scripts: HashSet<String>,
 }
 
 /// A changed frontend file: gzipped, with an ETag of its contents.
@@ -67,6 +70,7 @@ impl Frontend {
             index_html: crate::brand::rebrand_html(&render_index(&template), false),
             authorize_html: crate::brand::rebrand_html(&authorize, true),
             patched: Mutex::default(),
+            scripts: list_scripts(root),
         })
     }
 
@@ -74,6 +78,9 @@ impl Frontend {
     /// async threads.
     async fn patched(&self, dir: &str, name: &str) -> Option<Patched> {
         let key = format!("{dir}/{name}");
+        if !self.scripts.contains(&key) {
+            return None;
+        }
         if let Some(p) = self.patched.lock().get(&key) {
             return p.clone();
         }
@@ -85,6 +92,24 @@ impl Frontend {
         self.patched.lock().insert(key, p.clone());
         p
     }
+}
+
+/// The `.js` files in `frontend_latest` and `frontend_es5`, as `dir/name`.
+fn list_scripts(root: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for dir in ["frontend_latest", "frontend_es5"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if let Some(name) = e.file_name().to_str()
+                && name.ends_with(".js")
+            {
+                out.insert(format!("{dir}/{name}"));
+            }
+        }
+    }
+    out
 }
 
 /// One JavaScript file with Home Assistant's links rewritten ([`crate::clean`]) or its sidebar
@@ -259,17 +284,38 @@ pub fn routes(frontend: Option<Arc<Frontend>>) -> Router<AppState> {
             "/.well-known/change-password",
             get(|| async { Redirect::to("/profile") }),
         );
-    for name in [
-        "service_worker.js",
-        "sw-modern.js",
-        "sw-modern.js.map",
-        "sw-legacy.js",
-        "sw-legacy.js.map",
-        "robots.txt",
-    ] {
-        router = router.route_service(&format!("/{name}"), file(name));
+    // Home Assistant's service worker keeps the frontend's scripts in its own cache and
+    // answers from it, so a browser that ran it would never see enbygg's changed files. This
+    // one takes its place: it deletes those caches and leaves every request to the network.
+    for name in ["service_worker.js", "sw-modern.js", "sw-legacy.js"] {
+        router = router.route(&format!("/{name}"), get(service_worker));
     }
+    router = router.route_service("/robots.txt", file("robots.txt"));
     router.fallback(panel)
+}
+
+/// The service worker enbygg serves in place of Home Assistant's: no offline cache.
+const SERVICE_WORKER: &str = "// enbygg: no offline cache. It replaces a worker an earlier visit \
+installed, deletes that worker's caches and leaves every request to the network.
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .then(() => self.clients.claim()),
+  );
+});
+";
+
+async fn service_worker() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        SERVICE_WORKER,
+    )
+        .into_response()
 }
 
 async fn no_frontend() -> Html<&'static str> {
@@ -506,5 +552,38 @@ mod tests {
         h.insert(header::IF_NONE_MATCH, p.etag.parse().unwrap());
         let r = patched_response(p, &h);
         assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn only_scripts_that_exist_are_looked_at_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<html></html>").unwrap();
+        std::fs::write(dir.path().join("authorize.html"), "<html></html>").unwrap();
+        std::fs::create_dir(dir.path().join("frontend_latest")).unwrap();
+        std::fs::write(
+            dir.path().join("frontend_latest/a.js"),
+            r#"a="https://www.home-assistant.io/docs/energy/";"#,
+        )
+        .unwrap();
+        let fe = Frontend::load(dir.path()).unwrap();
+        assert!(fe.patched("frontend_latest", "a.js").await.is_some());
+        // Made-up names: nothing read, nothing kept.
+        for i in 0..100 {
+            let name = format!("made-up-{i}.js");
+            assert!(fe.patched("frontend_latest", &name).await.is_none());
+        }
+        assert_eq!(fe.patched.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_service_worker_clears_old_caches_and_keeps_none() {
+        let r = service_worker().await;
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let js = String::from_utf8(body.to_vec()).unwrap();
+        assert!(js.contains("caches.delete"));
+        assert!(!js.contains("fetch"), "{js}");
     }
 }

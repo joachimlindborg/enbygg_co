@@ -54,8 +54,11 @@ VTR, VSR, "Modbus for Residential units" manual D24810):
 - days to the next filter change, and the alarms.
 
 The plugin reads the unit's model first. A register only some models have becomes an entity only
-on those, so a VR and a VTC each get the defrosting entity that works on them. The profile never
-writes the register that saves settings to the unit's EEPROM.
+on those, so a VR and a VTC each get the defrosting entity that works on them. The model counts
+once it reads the same twice in a row, so a unit that answers zeros for a moment at start isn't
+taken for a VR 400. Entities of another model are removed, except ones you renamed or put in a
+room: those stay, unavailable, until you delete them. The profile never writes the register that
+saves settings to the unit's EEPROM.
 
 ## A device without a profile
 

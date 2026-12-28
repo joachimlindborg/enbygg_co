@@ -308,6 +308,8 @@ unavailable meanwhile. The host's tests also run the built `.wasm` files when th
 - [ ] No I/O, no clock, no threads: everything goes through `Ctx`.
 - [ ] The manifest lists every `host:port` the plugin uses, and every config key with help text.
 - [ ] Stable entity keys; typed entities with device class, unit and state class.
+- [ ] `ctx.remove_entity` only for entities that are really gone. An entry the user renamed or
+      put in a room isn't deleted: the host keeps it, unavailable, for the user to delete.
 - [ ] Lost contact: unavailable once, one warning, retries, "in contact again".
 - [ ] Every service call gets exactly one reply, also when the connection drops mid-way.
 - [ ] Configuration mistakes fail with a message that says what to change.

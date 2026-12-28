@@ -166,13 +166,13 @@ impl PlcNodes {
     /// A new `[[plc_nodes.modbus]]` list: only the devices that changed are touched, and the
     /// nodes they are on get their new device list.
     pub fn reconfigure_modbus(&self, list: Vec<modbus::ModbusDevice>) {
-        let (hass, old) = {
-            let mut g = self.inner.lock();
-            (g.hass.clone(), std::mem::take(&mut g.buses))
-        };
-        let new = modbus::reconfigure(&hass, &Arc::downgrade(&self.inner), old, list);
+        // Built under the lock, so a node's hello, values or a command in the meantime never
+        // finds an empty list. Making entities takes no lock of ours (values do it already,
+        // when a model becomes known), and events go out through channels.
         let mut g = self.inner.lock();
-        g.buses = new;
+        let hass = g.hass.clone();
+        let old = std::mem::take(&mut g.buses);
+        g.buses = modbus::reconfigure(&hass, &Arc::downgrade(&self.inner), old, list);
         let online: Vec<String> = g
             .nodes
             .iter()
@@ -359,7 +359,9 @@ impl Inner {
                     return;
                 };
                 let hello = node.hello.clone();
-                modbus::apply_values(&self.hass, &mut self.buses, id, &hello, &v);
+                if modbus::apply_values(&self.hass, &mut self.buses, id, &hello, &v) {
+                    self.send_bus(id);
+                }
             }
             "ack" => {
                 let Ok(ack) = serde_json::from_slice::<Json>(payload) else {
