@@ -239,7 +239,13 @@ async fn list(
     }
     let mut config = serde_json::Map::new();
     let path = config_dir.join(CONFIG_FILE);
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        // No file: the settings come from the command line.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if let Some(text) = text {
         let file: Config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let section = file
             .plugin
@@ -887,5 +893,16 @@ mod tests {
         std::fs::write(dir.path().join(CONFIG_FILE), "[http]\nport = \"x\"\n").unwrap();
         let err = load_config(dir.path()).unwrap_err();
         assert!(err.contains(CONFIG_FILE), "{err}");
+    }
+
+    #[cfg(feature = "ngenic")]
+    #[tokio::test]
+    async fn list_reports_a_config_it_cannot_read() {
+        // Not missing but unreadable (here: a directory): say so, not "set `token`".
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(CONFIG_FILE)).unwrap();
+        let err = list(dir.path(), "ngenic", &[]).await.unwrap_err();
+        assert!(err.contains(CONFIG_FILE), "{err}");
+        assert!(!err.contains("token"), "{err}");
     }
 }

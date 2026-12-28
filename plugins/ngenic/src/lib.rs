@@ -62,6 +62,8 @@ const RATE_LIMITED_MS: u64 = 60_000;
 const FIRST_BACKOFF_MS: u64 = 30_000;
 /// Tunes per page when listing the account.
 const PAGE_SIZE: usize = 100;
+/// The most pages read when listing the account: 10 000 Tunes.
+const MAX_PAGES: usize = 100;
 /// The shortest UUID prefix accepted in `tunes` and `nodes`.
 const MIN_PREFIX: usize = 8;
 const HOUR_MS: i64 = 3_600_000;
@@ -123,6 +125,8 @@ enum Phase {
     Idle,
     Discovering,
     Polling,
+    /// A round was dropped ([`Ngenic::retry`]): nothing is sent until the next one.
+    Waiting,
     Stopped,
 }
 
@@ -158,7 +162,8 @@ struct Node {
     kinds: Vec<String>,
     /// Types that have had a value: these are sensors, and are polled.
     live: BTreeSet<String>,
-    /// Types the API refuses (HTTP 400): never asked again.
+    /// Types the API refuses (HTTP 400) and that never had a value: not asked again until the
+    /// next discovery.
     dead: BTreeSet<String>,
 }
 
@@ -293,12 +298,20 @@ impl Ngenic {
                 && total.is_finite()
                 && total >= 0.0
             {
+                // What was published, recent hours included: the state must not go down after
+                // a restart, or HA takes it for a meter reset.
+                let shown = c
+                    .get("shown")
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(total)
+                    .max(total);
                 self.counters.insert(
                     key.clone(),
                     Counter {
                         total,
                         settled,
-                        shown: total,
+                        shown,
                     },
                 );
             }
@@ -309,7 +322,12 @@ impl Ngenic {
         let energy: serde_json::Map<String, Value> = self
             .counters
             .iter()
-            .map(|(k, c)| (k.clone(), json!({"total": c.total, "settled": c.settled})))
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    json!({"total": c.total, "settled": c.settled, "shown": c.shown}),
+                )
+            })
             .collect();
         ctx.store(json!({ "energy": energy }));
     }
@@ -420,7 +438,7 @@ impl Ngenic {
     /// Send the next queued request, at most one per [`SPACING_MS`], or finish the round when
     /// there is none.
     fn pump(&mut self, ctx: &mut Ctx) {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.phase == Phase::Waiting {
             return;
         }
         if self.queue.is_empty() {
@@ -484,6 +502,8 @@ impl Ngenic {
             ctx.all_unavailable();
         }
         self.failing = true;
+        // The round is over: no reply may finish it (and so count as success) now.
+        self.phase = Phase::Waiting;
         ctx.timer(T_POLL, after_ms);
     }
 
@@ -561,7 +581,7 @@ impl Ngenic {
             Pending::Tune { tune } => self.tune_reply(&tune, &body, ctx),
             Pending::Rooms { tune } => self.rooms_reply(&tune, &body, ctx),
             Pending::Nodes { tune } => self.nodes_reply(&tune, &body),
-            Pending::Types { node, .. } => self.types_reply(&node, &body),
+            Pending::Types { node, .. } => self.types_reply(&node, r.ok(), &body),
             Pending::Latest { node, kind } => self.latest_reply(&node, &kind, r.status, &body, ctx),
             Pending::Energy { node, kind, from } => {
                 self.energy_reply(&node, &kind, from, r.status, &body, ctx);
@@ -578,6 +598,7 @@ impl Ngenic {
             self.tune_order.clear();
         }
         let list = body.as_array().map(Vec::as_slice).unwrap_or_default();
+        let before = self.tune_order.len();
         for t in list {
             let Some(id) = t.get("tuneUuid").and_then(Value::as_str).and_then(uuid) else {
                 continue;
@@ -600,7 +621,10 @@ impl Ngenic {
             }
             self.tune_order.push(id);
         }
-        if list.len() >= PAGE_SIZE {
+        // A full page may have a next one; one that adds nothing new means the API ignores
+        // `page`.
+        let new = self.tune_order.len() > before;
+        if list.len() >= PAGE_SIZE && new && page + 1 < MAX_PAGES {
             self.enqueue(Pending::Tunes { page: page + 1 }, tunes_path(page + 1));
             return;
         }
@@ -761,7 +785,8 @@ impl Ngenic {
                     track_mode: int(device, "typeSpecificMode"),
                     kinds: old.kinds,
                     live: old.live,
-                    dead: old.dead,
+                    // Asked again: a type refused once may be served now.
+                    dead: BTreeSet::new(),
                 },
             );
             if !self.node_order.contains(&id) {
@@ -777,11 +802,12 @@ impl Ngenic {
         }
     }
 
-    fn types_reply(&mut self, node: &str, body: &Value) {
-        let kinds: Vec<String> = body
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    fn types_reply(&mut self, node: &str, ok: bool, body: &Value) {
+        // A 403 or 404 now and then is not "no types": keep what is known.
+        let Some(list) = body.as_array().filter(|_| ok) else {
+            return;
+        };
+        let kinds: Vec<String> = list
             .iter()
             .filter_map(Value::as_str)
             // Goes into a URL: only the plain names Ngenic uses.
@@ -797,11 +823,7 @@ impl Ngenic {
     fn latest_reply(&mut self, node: &str, kind: &str, status: u16, m: &Value, ctx: &mut Ctx) {
         let key = format!("{node}:{kind}");
         if status == 400 {
-            // "Type energy_kWH is not supported for latest".
-            if let Some(n) = self.nodes.get_mut(node) {
-                n.dead.insert(kind.to_string());
-                n.live.remove(kind);
-            }
+            self.refused(node, kind, &key, ctx);
             return;
         }
         let value = (m.get("hasValue").and_then(Value::as_bool) == Some(true))
@@ -844,10 +866,7 @@ impl Ngenic {
     ) {
         let key = format!("{node}:{kind}");
         if status == 400 {
-            if let Some(n) = self.nodes.get_mut(node) {
-                n.dead.insert(kind.to_string());
-                n.live.remove(kind);
-            }
+            self.refused(node, kind, &key, ctx);
             return;
         }
         // (hour start, kWh); `time` is the period's start, in UTC as `from` was.
@@ -898,7 +917,7 @@ impl Ngenic {
         }
         c.shown = c.shown.max(c.total + recent);
         let shown = c.shown;
-        let changed = c.total != before.total || c.settled != before.settled;
+        let changed = *c != before;
         if changed && !self.list {
             self.save(ctx);
         }
@@ -913,6 +932,22 @@ impl Ngenic {
             n.live.insert(kind.to_string());
         }
         ctx.set_number(&key, Some(shown));
+    }
+
+    /// HTTP 400 for a type. One that never had a value is one the API does not serve this way
+    /// ("Type energy_kWH is not supported for latest"): not asked again until the next
+    /// discovery. One that had values is kept, and unavailable until it answers again.
+    fn refused(&mut self, node: &str, kind: &str, key: &str, ctx: &mut Ctx) {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return;
+        };
+        if n.live.contains(kind) {
+            if self.added.contains(key) {
+                ctx.unavailable(key);
+            }
+        } else {
+            n.dead.insert(kind.to_string());
+        }
     }
 
     fn warn_unknown_nodes(&self, ctx: &mut Ctx) {
