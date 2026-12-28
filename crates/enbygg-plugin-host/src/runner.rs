@@ -714,21 +714,41 @@ impl Runner {
         let Some(ent) = self.entities.remove(key) else {
             // Not added in this run: an entry an earlier run left in the registry.
             let uid = format!("{}:{key}", self.instance);
-            let ids: Vec<String> = self
+            let entries = self
                 .hass
                 .entities()
-                .filter(|e| e.platform == self.manifest.id && e.unique_id == uid)
-                .into_iter()
-                .map(|e| e.entity_id.to_string())
-                .collect();
-            for id in ids {
-                if self.hass.remove_entity(&id).is_ok() {
+                .filter(|e| e.platform == self.manifest.id && e.unique_id == uid);
+            for e in entries {
+                let id = e.entity_id.to_string();
+                if e.customised() {
+                    tracing::info!(
+                        "{}: {id} is no longer used, but you changed it, so it stays \
+                         (unavailable) until you delete it",
+                        self.instance
+                    );
+                } else if self.hass.remove_entity(&id).is_ok() {
                     tracing::info!("{}: removed {id}", self.instance);
                 }
             }
             return;
         };
         let id = ent.entity().entity_id().to_string();
+        if self
+            .hass
+            .entities()
+            .get(&id)
+            .is_some_and(|e| e.customised())
+        {
+            // The user's renames and rooms aren't thrown away: the entity stays, unavailable.
+            ent.entity().set_unavailable();
+            tracing::info!(
+                "{}: {id} is no longer used, but you changed it, so it stays (unavailable) \
+                 until you delete it",
+                self.instance
+            );
+            self.entities.insert(key.to_string(), ent);
+            return;
+        }
         match &ent {
             Ent::Light(_) => {
                 light::remove(&self.hass, &id);

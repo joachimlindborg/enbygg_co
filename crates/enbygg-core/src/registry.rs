@@ -76,6 +76,18 @@ impl EntityEntry {
         self.entity_id.domain()
     }
 
+    /// The user changed it: renamed it, gave it an icon, class or area, or hid or disabled it.
+    /// An integration that no longer needs such an entry leaves it (unavailable) for the user
+    /// to delete, rather than throwing their changes away.
+    pub fn customised(&self) -> bool {
+        self.name.is_some()
+            || self.icon.is_some()
+            || self.device_class.is_some()
+            || self.area_id.is_some()
+            || self.disabled
+            || self.hidden
+    }
+
     /// The name shown: the user's, else the integration's.
     pub fn display_name(&self) -> Option<&str> {
         self.name.as_deref().or(self.original_name.as_deref())

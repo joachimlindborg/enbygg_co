@@ -1032,3 +1032,37 @@ async fn a_plugin_can_remove_an_entry_an_earlier_run_left() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn an_entry_the_user_changed_is_kept_when_the_plugin_removes_it() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    // An earlier version made `old`, and the user put it in a room.
+    let old = enbygg_core::registry::NewEntry {
+        platform: "tidy".into(),
+        unique_id: "tidy-a:old".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    let (id, _) = hass
+        .entities()
+        .get_or_create("sensor", old, "old_thing", |_| false)
+        .unwrap();
+    let patch = enbygg_core::registry::EntityPatch {
+        area_id: Some(Some("kitchen".into())),
+        ..Default::default()
+    };
+    hass.entities().update(id.as_str(), patch).unwrap();
+    start(
+        &hass,
+        spec("tidy-a", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    // The plugin asked for it to go, but the user's change isn't thrown away.
+    let kept = hass.entities().get(id.as_str()).unwrap();
+    assert_eq!(kept.area_id.as_deref(), Some("kitchen"));
+}

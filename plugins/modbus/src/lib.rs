@@ -145,6 +145,13 @@ pub struct Modbus {
     models_applied: bool,
     /// A failed read of the model register was logged (once, it is retried each cycle).
     model_warned: bool,
+    /// The model register's last answer: a model counts once it reads the same twice in a
+    /// row, so a unit that answers zeros for a moment at start isn't taken for another model.
+    model_seen: Option<u16>,
+    /// Reads of the model register that haven't settled yet.
+    model_reads: u8,
+    /// The name the entities were added with, kept when the model is learned later.
+    entity_name: Option<String>,
     connected: bool,
     stopped: bool,
     buf: Vec<u8>,
@@ -563,8 +570,21 @@ impl Modbus {
                 let id = self.identify().cloned();
                 let mut versions = false;
                 match (result, id) {
+                    (Ok(Response::Registers(w)), Some(_))
+                        if self.model_seen != Some(w.get(0).unwrap_or(0)) =>
+                    {
+                        // A first or changed answer: read it again before trusting it. Right
+                        // away while the entities wait for it, else at the next cycle.
+                        self.model_seen = Some(w.get(0).unwrap_or(0));
+                        self.model_reads = self.model_reads.saturating_add(1);
+                        if !self.added && self.model_reads < 4 {
+                            self.queue.push_front(Job::Identify);
+                            return;
+                        }
+                    }
                     (Ok(Response::Registers(w)), Some(id)) => {
-                        // An answer, named or not, is final: only a failed read is tried again.
+                        // The same answer twice, named or not, is final: only a failed or
+                        // changing read is tried again.
                         self.model_done = true;
                         let v = w.get(0).unwrap_or(0);
                         match id.values.get(&v.to_string()) {
@@ -802,6 +822,7 @@ impl Modbus {
         // Removed first, so a new entity can take the id an old one had.
         self.remove_other_models(ctx);
         let (name, device) = self.device();
+        self.entity_name = Some(name.clone());
         for def in &self.registers {
             self.add_register(def, &name, &device, ctx);
         }
@@ -835,7 +856,9 @@ impl Modbus {
         self.odd_values.clear();
         self.queue_cycle();
         self.remove_other_models(ctx);
-        let (name, device) = self.device();
+        // The entities already there keep their names: the new ones are named the same way.
+        let (fresh, device) = self.device();
+        let name = self.entity_name.clone().unwrap_or(fresh);
         let new: Vec<RegisterDef> = self
             .registers
             .iter()
