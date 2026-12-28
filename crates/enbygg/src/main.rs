@@ -436,9 +436,15 @@ fn load_config(dir: &Path) -> Result<Config, String> {
 fn load_config_text(dir: &Path) -> Result<(Config, Option<String>), String> {
     let path = dir.join(CONFIG_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text)
-            .map(|c| (c, Some(text)))
-            .map_err(|e| format!("{}: {e}", path.display())),
+        // Placed by line and column, without quoting the line: it may hold a password.
+        Ok(text) => match toml::from_str(&text) {
+            Ok(c) => Ok((c, Some(text))),
+            Err(e) => Err(format!(
+                "{}: {}",
+                path.display(),
+                live::parse_error(&e, &text)
+            )),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let config = Config::default();
             let text = toml::to_string_pretty(&config).map_err(|e| e.to_string())?;
@@ -726,6 +732,19 @@ mod tests {
         assert!(args(&["--config"]).is_err());
         let a = args(&["plugins"]).unwrap().unwrap();
         assert_eq!(a.command, Some(Command::Plugins));
+    }
+
+    #[test]
+    fn a_mistake_at_start_is_placed_without_quoting_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            "[[plugin]]\nuse = \"p1\"\npassword = \"hunter2\n",
+        )
+        .unwrap();
+        let e = load_config(dir.path()).unwrap_err();
+        assert!(!e.contains("hunter2"), "{e}");
+        assert!(e.contains("line 3,"), "{e}");
     }
 
     #[test]

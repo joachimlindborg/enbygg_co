@@ -176,6 +176,9 @@ impl Live {
                     }
                     tokio::time::sleep(SETTLE).await;
                 }
+                // Taken before the file is read, so a save made while this one is applied is
+                // seen as new next time round.
+                let before = live.stamps(&path);
                 let result = match std::fs::read_to_string(&path) {
                     Ok(text) => live.reload(text).await,
                     Err(e) => Err(format!("{}: {e}", path.display())),
@@ -196,7 +199,7 @@ impl Live {
                     }
                     Err(e) => tracing::error!("enbygg.toml: {e}; the running config stays"),
                 }
-                seen = live.stamps(&path);
+                seen = before;
                 if let Some(reply) = asked {
                     let _ = reply.send(result);
                 }
@@ -322,6 +325,8 @@ impl Live {
 
         // PLC nodes and the Modbus devices on their buses.
         #[cfg(feature = "plc-nodes")]
+        let mut plc_kept = false;
+        #[cfg(feature = "plc-nodes")]
         {
             let broker_changed = {
                 let strip = |c: &crate::PlcNodesSection| {
@@ -341,6 +346,7 @@ impl Live {
                         ));
                     }
                     if broker_changed {
+                        plc_kept = true;
                         out.later.push(
                             "[plc_nodes] (other than its Modbus devices) applies at the next start"
                                 .into(),
@@ -366,6 +372,22 @@ impl Live {
 
         // What can't change live yet.
         let old = &self.applied;
+        // What runs now: the new config, except the parts that wait for the next start, which
+        // stay as they run. So their warning comes again at each reload until they apply, and
+        // the PLC nodes start with the broker that really runs.
+        let mut running = new.clone();
+        running.core = old.core.clone();
+        running.http = old.http.clone();
+        running.mqtt = old.mqtt.clone();
+        running.history = old.history.clone();
+        running.rules = old.rules.clone();
+        running.demo = old.demo.clone();
+        #[cfg(feature = "plc-nodes")]
+        if plc_kept {
+            let modbus = std::mem::take(&mut running.plc_nodes.modbus);
+            running.plc_nodes = old.plc_nodes.clone();
+            running.plc_nodes.modbus = modbus;
+        }
         for (name, changed) in [
             ("[core]", !same(&new.core, &old.core)),
             ("[http]", !same(&new.http, &old.http)),
@@ -382,14 +404,14 @@ impl Live {
             }
         }
 
-        self.applied = new;
+        self.applied = running;
         self.applied_text = Some(plan.text);
         out
     }
 }
 
 /// A parse error by line and column, without quoting the line: it may hold a password.
-fn parse_error(e: &toml::de::Error, text: &str) -> String {
+pub(crate) fn parse_error(e: &toml::de::Error, text: &str) -> String {
     match e.span() {
         Some(span) => {
             let before = text.get(..span.start).unwrap_or(text);
@@ -497,6 +519,21 @@ port = 2
         assert!(a.done.is_empty());
         assert_eq!(a.later.len(), 1);
         assert!(a.later[0].starts_with("[http] changed"), "{:?}", a.later);
+
+        // It still waits for the next start: the next change says so again, and what runs is
+        // still the old port.
+        let with_http = format!("{swapped}\n[http]\nport = 8200\n");
+        let a = live
+            .change(with_http.replace("port = 3", "port = 4"))
+            .await
+            .unwrap();
+        assert_eq!(a.done, ["plugin b restarted with its new settings"]);
+        assert!(
+            a.later.iter().any(|l| l.starts_with("[http] changed")),
+            "{:?}",
+            a.later
+        );
+        assert_ne!(live.applied.http.port, 8200);
     }
 
     #[tokio::test]

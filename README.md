@@ -355,7 +355,10 @@ temperatures, the temperature set point, heaters, the rotor's status, defrosting
 alarms. The plugin reads the model register first ("the device says it is a VTC 700"). A register
 only some models have says so (`models = ["VTC 300", "VTC 700"]`, names from the profile's
 `identify`), and becomes an entity only on those: a VTC and a VR each get the defrosting entity
-that works on them, not one that never changes. Only the fan level is writable, and the profile
+that works on them, not one that never changes. The model counts once it reads the same twice in
+a row, so a unit that answers zeros for a moment at start isn't taken for a VR 400. Entities of
+another model are removed, except ones you renamed or put in a room: those stay, unavailable,
+until you delete them. Only the fan level is writable, and the profile
 never writes the register that saves settings to the unit's EEPROM.
 
 No profile yet? List registers in the config, with the same fields:

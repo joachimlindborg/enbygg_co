@@ -737,15 +737,23 @@ impl Runner {
             );
             return;
         }
+        // Its last state, when the entity is made again in the middle of a run: the plugin
+        // sends a state only when it changes, so it wouldn't come again.
+        let mut kept_state = None;
         if let Some(old) = self.descs.get(&desc.key) {
+            let mid_run = self.claimed.contains(&desc.key);
             self.claimed.insert(desc.key.clone());
             if *old == desc {
                 // Re-added after a restart: keep the entity and its id.
                 return;
             }
-            // Its name, icon, device or kind changed with the config: made again. The registry
-            // entry stays (with the user's changes), unless the domain changed.
+            // Its name, icon, device or kind changed (with the config, or a device's firmware
+            // version): made again. The registry entry stays (with the user's changes), unless
+            // the domain changed.
             if old.kind.domain() == domain {
+                if mid_run && let Some(ent) = self.entities.get(&desc.key) {
+                    kept_state = self.hass.states().get(ent.entity().entity_id().as_str());
+                }
                 self.detach(&desc.key);
             } else {
                 self.remove_entity(&desc.key);
@@ -848,6 +856,13 @@ impl Runner {
         };
         match made {
             Ok(Some(e)) => {
+                if let Some(s) = kept_state {
+                    let mut attributes = (*s.attributes).clone();
+                    for k in ["friendly_name", "icon", "device_class"] {
+                        attributes.remove(k);
+                    }
+                    e.entity().write(&s.state, attributes);
+                }
                 self.hass
                     .mark_loaded(&format!("{}.{domain}", self.manifest.id));
                 self.claimed.insert(desc.key.clone());
@@ -901,15 +916,19 @@ impl Runner {
         let Some(ent) = self.entities.remove(key) else {
             // Not added in this run: an entry an earlier run left in the registry.
             let uid = format!("{}:{key}", self.instance);
-            let ids: Vec<String> = self
+            let entries = self
                 .hass
                 .entities()
-                .filter(|e| e.platform == self.manifest.id && e.unique_id == uid)
-                .into_iter()
-                .map(|e| e.entity_id.to_string())
-                .collect();
-            for id in ids {
-                if self.hass.remove_entity(&id).is_ok() {
+                .filter(|e| e.platform == self.manifest.id && e.unique_id == uid);
+            for e in entries {
+                let id = e.entity_id.to_string();
+                if e.customised() {
+                    tracing::info!(
+                        "{}: {id} is no longer used, but you changed it, so it stays \
+                         (unavailable) until you delete it",
+                        self.instance
+                    );
+                } else if self.hass.remove_entity(&id).is_ok() {
                     tracing::info!("{}: removed {id}", self.instance);
                 }
             }
@@ -917,6 +936,21 @@ impl Runner {
         };
         let id = ent.entity().entity_id().to_string();
         self.forget(&ent, &id);
+        if self
+            .hass
+            .entities()
+            .get(&id)
+            .is_some_and(|e| e.customised())
+        {
+            // The user's renames and rooms aren't thrown away: the entry stays, unavailable.
+            ent.entity().set_unavailable();
+            tracing::info!(
+                "{}: {id} is no longer used, but you changed it, so it stays (unavailable) \
+                 until you delete it",
+                self.instance
+            );
+            return;
+        }
         ent.entity().remove();
         tracing::info!("{}: removed {id}", self.instance);
     }

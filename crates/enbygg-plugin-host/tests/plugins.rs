@@ -1181,3 +1181,80 @@ async fn an_instance_given_another_plugin_drops_the_old_ones_services() {
     until(&hass, "switch.lamp", "off").await;
     assert!(!hass.services().has("echo", "ask"));
 }
+
+#[tokio::test]
+async fn an_entry_the_user_changed_is_kept_when_the_plugin_removes_it() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    // An earlier version made `old`, and the user put it in a room.
+    let old = enbygg_core::registry::NewEntry {
+        platform: "tidy".into(),
+        unique_id: "tidy-a:old".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    let (id, _) = hass
+        .entities()
+        .get_or_create("sensor", old, "old_thing", |_| false)
+        .unwrap();
+    let patch = enbygg_core::registry::EntityPatch {
+        area_id: Some(Some("kitchen".into())),
+        ..Default::default()
+    };
+    hass.entities().update(id.as_str(), patch).unwrap();
+    start(
+        &hass,
+        spec("tidy-a", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    // The plugin asked for it to go, but the user's change isn't thrown away.
+    let kept = hass.entities().get(id.as_str()).unwrap();
+    assert_eq!(kept.area_id.as_deref(), Some("kitchen"));
+}
+
+/// Adds its sensor, sets it, then announces it again with a new name (a device whose firmware
+/// version changed, say), as plugins that follow a device's announcements do.
+#[derive(Default)]
+struct Renamer;
+
+impl Plugin for Renamer {
+    fn manifest() -> Manifest {
+        Manifest::new("renamer", "Renamer", "1").domains(&["sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Start { .. } = event {
+            ctx.add_entity(entity::sensor("t", "Probe"));
+            ctx.set_number("t", Some(21.5));
+            ctx.add_entity(entity::sensor("t", "Probe 2"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_entity_announced_again_mid_run_keeps_its_state() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    start(
+        &hass,
+        spec("renamer-a", native::<Renamer>(), json!({})),
+        dir.path(),
+    );
+    for _ in 0..500 {
+        if hass
+            .states()
+            .get("sensor.probe")
+            .is_some_and(|s| s.attributes.get("friendly_name") == Some(&json!("Probe 2")))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let s = hass.states().get("sensor.probe").unwrap();
+    assert_eq!(s.attributes.get("friendly_name"), Some(&json!("Probe 2")));
+    assert_eq!(s.state, "21.5");
+}
