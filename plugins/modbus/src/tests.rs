@@ -29,6 +29,10 @@ struct FakeUnit {
     sparse: bool,
     /// The plugin's answers to service calls.
     replies: Vec<(u32, Result<serde_json::Value, String>)>,
+    /// Reads that include one of these addresses fail with an exception.
+    broken: Vec<u16>,
+    /// Every remove_entity the plugin sent.
+    removed: Vec<String>,
 }
 
 impl FakeUnit {
@@ -63,6 +67,8 @@ impl FakeUnit {
             quiet_others: false,
             sparse: false,
             replies: Vec::new(),
+            broken: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
@@ -77,6 +83,7 @@ impl FakeUnit {
                         self.log.push(message)
                     }
                     Action::Reply { call, result } => self.replies.push((call, result)),
+                    Action::RemoveEntity { entity } => self.removed.push(entity),
                     _ => {}
                 }
             }
@@ -113,7 +120,11 @@ impl FakeUnit {
         } else {
             match pdu::parse_request(f.pdu) {
                 Ok(ServerRequest::Read { address, count, .. })
-                    if self.limit.is_some_and(|l| address + count > l) =>
+                    if self.limit.is_some_and(|l| address + count > l)
+                        || self
+                            .broken
+                            .iter()
+                            .any(|b| (address..address + count).contains(b)) =>
                 {
                     pdu::encode_exception(func, Exception::ILLEGAL_DATA_ADDRESS, &mut out).unwrap()
                 }
@@ -319,6 +330,103 @@ fn a_vr_700_shows_its_rotor_set_point_and_airflows() {
     assert_eq!(on(&h, "fan_alarm"), Some(false));
     // Still read-only apart from the fan level.
     assert!(unit.writes.is_empty());
+}
+
+#[test]
+fn a_vtc_has_no_rotor_and_a_vr_drops_the_vtc_defrosting() {
+    // A VTC has a counterflow exchanger: no rotor entities, and its own defrosting register.
+    let mut unit = FakeUnit::vtc700();
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    for key in [
+        "rotor_state",
+        "rotor_relay",
+        "rotor_alarm",
+        "defrost_state_vr",
+    ] {
+        assert!(!h.entities.contains_key(key), "{key}");
+    }
+    assert!(h.entities.contains_key("defrost_state"));
+    assert!(unit.removed.contains(&"rotor_state".to_string()));
+
+    // A VR removes the VTC defrosting an earlier version made for every unit, before it adds
+    // its own, so the new entity can take the old id.
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(500, 1); // VR 700
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    let mut order = Vec::new();
+    loop {
+        let mut sent = Vec::new();
+        for a in h.take() {
+            match a {
+                Action::Send { data, .. } => sent.push(data),
+                Action::RemoveEntity { entity } => order.push(format!("-{entity}")),
+                Action::AddEntity { entity } => order.push(format!("+{}", entity.key)),
+                _ => {}
+            }
+        }
+        if sent.is_empty() {
+            break;
+        }
+        for frame in sent {
+            let reply = unit.reply(&frame);
+            h.send(Event::Received {
+                conn: CONN,
+                data: reply,
+            });
+        }
+    }
+    let removed = order.iter().position(|a| a == "-defrost_state").unwrap();
+    let added = order.iter().position(|a| a == "+defrost_state_vr").unwrap();
+    assert!(removed < added, "{order:?}");
+    assert!(!order.contains(&"+defrost_state".to_string()));
+    assert!(order.contains(&"+rotor_state".to_string()));
+}
+
+#[test]
+fn a_model_read_that_fails_is_tried_again_and_then_adds_the_models_registers() {
+    let mut unit = FakeUnit::vtc700();
+    unit.broken = vec![500]; // register 501, the model
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    // The entities every model has are there and polled; nothing was removed.
+    assert_eq!(h.number("supply_temperature"), Some(18.2));
+    assert!(!h.entities.contains_key("defrost_state"));
+    assert!(unit.removed.is_empty(), "{:?}", unit.removed);
+    let warned = |unit: &FakeUnit| {
+        unit.log
+            .iter()
+            .filter(|l| l.contains("could not read the model register"))
+            .count()
+    };
+    assert_eq!(warned(&unit), 1);
+
+    // Still failing next cycle: tried again, logged once.
+    h.advance(10_000);
+    unit.answer(&mut h);
+    assert_eq!(warned(&unit), 1);
+    assert!(!h.entities.contains_key("defrost_state"));
+
+    // It answers: the VTC's registers come, the rotor's are removed, polling goes on.
+    unit.broken.clear();
+    unit.holding.insert(650, 1);
+    h.advance(10_000);
+    unit.answer(&mut h);
+    assert!(h.entities.contains_key("defrost_state"));
+    assert!(unit.removed.contains(&"rotor_state".to_string()));
+    assert_eq!(
+        h.entities["defrost_state"]
+            .device
+            .as_ref()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("VTC 700")
+    );
+    h.advance(10_000);
+    unit.answer(&mut h);
+    assert!(text(&h, "defrost_state").is_some());
+    assert_eq!(h.number("supply_temperature"), Some(18.2));
 }
 
 #[test]

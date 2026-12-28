@@ -859,3 +859,40 @@ async fn reqwest_free_get(port: u16, path: &str) -> String {
     s.read_to_end(&mut out).await.unwrap();
     String::from_utf8_lossy(&out[..out.len().min(200)]).to_string()
 }
+
+#[tokio::test]
+async fn a_model_the_profile_doesnt_name_removes_nothing_and_a_wrong_one_is_put_right() {
+    let hass = Hass::new(CoreConfig::default());
+    let devices = crate::modbus::devices(&[json!({
+        "node": "StamPLC",
+        "name": "Ventilation",
+        "profile": "systemair-residential",
+    })])
+    .unwrap();
+    let mut devs = crate::modbus::add_entities(&hass, &std::sync::Weak::new(), devices);
+    let hello = json!({"name": "StamPLC"});
+    let model = |raw: i64| {
+        json!({"devices": {"ventilation": {"online": true, "values": {
+            enbygg_plc_node::bus::MODEL_KEY: raw,
+        }}}})
+    };
+    let ids = |hass: &Hass, key: &str| {
+        hass.entities()
+            .filter(|e| e.unique_id.ends_with(&format!(":{key}")))
+            .len()
+    };
+    // A VTC 700: its defrosting, no rotor.
+    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(5));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    assert_eq!(ids(&hass, "rotor_state"), 0);
+    // A value the profile doesn't name (a bad reading, or an unknown firmware): nothing goes.
+    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(99));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    // A wrong named reading, then the right one again: the VTC's entity comes back.
+    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(1));
+    assert_eq!(ids(&hass, "defrost_state"), 0);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 1);
+    crate::modbus::apply_values(&hass, &mut devs, "stamplc", &hello, &model(5));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 0);
+}

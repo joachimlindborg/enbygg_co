@@ -227,12 +227,14 @@ register = 751
 bit = 1
 device_class = "heat"
 
-# Rotor (VR and VSR: the rotating heat exchanger)
+# Rotor: the rotating heat exchanger of VR, VSR and VTR units. VTC units have a counterflow
+# exchanger, so they get none of these.
 
 [[register]]
 key = "rotor_state"
 name = "Rotor"
 register = 351
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VSR 150", "VSR 300", "VSR 300 DE", "VSR 500", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
 icon = "mdi:sync"
 values = { 0 = "Normal", 1 = "Rotor fault assumed", 2 = "Rotor fault detected", 3 = "Summer mode pending", 4 = "Summer mode", 5 = "Leaving manual summer mode", 6 = "Manual summer mode", 7 = "Cleaning in summer mode", 8 = "Cleaning in manual summer mode", 9 = "Fans off", 10 = "Cleaning with fans off", 11 = "Rotor fault cleared" }
 
@@ -241,6 +243,7 @@ key = "rotor_relay"
 name = "Rotor relay"
 register = 352
 bit = 0
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VSR 150", "VSR 300", "VSR 300 DE", "VSR 500", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
 device_class = "running"
 diagnostic = true
 
@@ -328,6 +331,7 @@ key = "rotor_alarm"
 name = "Rotor alarm"
 register = 801
 bit = 3
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VSR 150", "VSR 300", "VSR 300 DE", "VSR 500", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
 device_class = "problem"
 
 [[register]]

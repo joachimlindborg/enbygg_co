@@ -812,6 +812,20 @@ impl Runner {
 
     fn remove_entity(&mut self, key: &str) {
         let Some(ent) = self.entities.remove(key) else {
+            // Not added in this run: an entry an earlier run left in the registry.
+            let uid = format!("{}:{key}", self.instance);
+            let ids: Vec<String> = self
+                .hass
+                .entities()
+                .filter(|e| e.platform == self.manifest.id && e.unique_id == uid)
+                .into_iter()
+                .map(|e| e.entity_id.to_string())
+                .collect();
+            for id in ids {
+                if self.hass.remove_entity(&id).is_ok() {
+                    tracing::info!("{}: removed {id}", self.instance);
+                }
+            }
             return;
         };
         let id = ent.entity().entity_id().to_string();

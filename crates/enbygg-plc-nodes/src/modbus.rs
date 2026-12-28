@@ -254,7 +254,10 @@ pub(crate) struct BusDevice {
     /// Register key → entity id, for the node's program. Registers that only some models have
     /// are left out, so the message the node keeps doesn't change once the model is known.
     pub entity_ids: BTreeMap<String, String>,
-    model_said: bool,
+    /// The model the last named reading gave.
+    model: Option<String>,
+    /// A model value the profile doesn't name was logged.
+    model_odd: bool,
 }
 
 /// Make every device's entities, unavailable until values come. Registers that only some
@@ -342,7 +345,8 @@ impl BusDevice {
             shared: shared.clone(),
             entities: BTreeMap::new(),
             entity_ids: BTreeMap::new(),
-            model_said: false,
+            model: None,
+            model_odd: false,
         };
         let defs: Vec<RegisterDef> = d
             .cfg
@@ -514,7 +518,42 @@ impl BusDevice {
 
     /// The device said what model it is: make the entities only it has, and drop old ones of
     /// registers it doesn't have (from before profiles said which models have them).
-    fn model_known(&mut self, hass: &Hass, model: Option<&str>) {
+    /// A reading of the model register. Each time it names another model, that model's
+    /// registers come and other models' go, so a wrong reading is put right by the next good
+    /// one. A value the profile doesn't name changes nothing: nothing is removed for it.
+    fn model_reading(&mut self, hass: &Hass, raw: &str) {
+        let named = self
+            .cfg
+            .registers
+            .identify
+            .as_ref()
+            .and_then(|i| i.values.get(raw).cloned());
+        let Some(named) = named else {
+            if !self.model_odd {
+                self.model_odd = true;
+                tracing::warn!(
+                    "plc nodes: {} on {} says model {raw}, which its profile doesn't name: \
+                     registers only some models have stay out",
+                    self.cfg.name,
+                    self.cfg.node
+                );
+            }
+            return;
+        };
+        if self.model.as_deref() == Some(named.as_str()) {
+            return;
+        }
+        tracing::info!(
+            "plc nodes: {} answers on {}: {named}",
+            self.cfg.name,
+            self.cfg.node
+        );
+        self.model = Some(named.clone());
+        self.model_known(hass, &named);
+    }
+
+    fn model_known(&mut self, hass: &Hass, model: &str) {
+        let model = Some(model);
         let defs: Vec<RegisterDef> = self
             .cfg
             .registers
@@ -523,11 +562,11 @@ impl BusDevice {
             .filter(|r| !r.models.is_empty())
             .cloned()
             .collect();
-        for def in &defs {
-            if def.fits(model) {
-                if !self.entities.contains_key(&def.key) {
-                    self.add(hass, def);
-                }
+        // Removed first, so an entity of this model can take the id another one had.
+        for def in defs.iter().filter(|d| !d.fits(model)) {
+            // A model read earlier (a wrong reading, now corrected) may have added it.
+            if let Some(ent) = self.entities.remove(&def.key) {
+                drop_entity(hass, &ent);
                 continue;
             }
             let uid = self.unique_id(def);
@@ -544,7 +583,34 @@ impl BusDevice {
                 }
             }
         }
+        for def in defs.iter().filter(|d| d.fits(model)) {
+            if !self.entities.contains_key(&def.key) {
+                self.add(hass, def);
+            }
+        }
     }
+}
+
+/// Remove an entity this run made: its state, its registry entry, and its domain's copy.
+fn drop_entity(hass: &Hass, ent: &Ent) {
+    let entity = match ent {
+        Ent::Sensor(h) => h.entity(),
+        Ent::Binary(h) => h.entity(),
+        Ent::Select(h) => h.entity(),
+        Ent::Switch(h) => h.entity(),
+    };
+    let id = entity.entity_id().to_string();
+    match ent {
+        Ent::Select(_) => {
+            select::remove(hass, &id);
+        }
+        Ent::Switch(_) => {
+            switch::remove(hass, &id);
+        }
+        Ent::Sensor(_) | Ent::Binary(_) => {}
+    }
+    entity.remove();
+    tracing::info!("plc nodes: removed {id}");
 }
 
 /// Whether device `d` is on the node with this id and hello.
@@ -586,25 +652,8 @@ pub(crate) fn apply_values(
     for d in devices.iter_mut().filter(|d| on_node(d, id, hello)) {
         let v = &values["devices"][d.cfg.key.as_str()];
         let online = v["online"] == true;
-        if online
-            && !d.model_said
-            && let Some(model) = v["values"][MODEL_KEY].as_f64()
-        {
-            d.model_said = true;
-            let raw = (model as i64).to_string();
-            let known = d
-                .cfg
-                .registers
-                .identify
-                .as_ref()
-                .and_then(|i| i.values.get(&raw).cloned());
-            tracing::info!(
-                "plc nodes: {} answers on {}: {}",
-                d.cfg.name,
-                d.cfg.node,
-                known.clone().unwrap_or_else(|| format!("model {raw}"))
-            );
-            d.model_known(hass, known.as_deref());
+        if online && let Some(model) = v["values"][MODEL_KEY].as_f64() {
+            d.model_reading(hass, &(model as i64).to_string());
         }
         for def in &d.cfg.registers.registers {
             let Some(e) = d.entities.get(&def.key) else {
