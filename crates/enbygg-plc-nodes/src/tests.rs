@@ -450,6 +450,19 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         json!({"node": "StamPLC", "name": "Mystery box", "unit": 2}),
     ])
     .unwrap();
+    // Left over from when every unit got the VR/VTR defrosting entity.
+    let old = enbygg_core::registry::NewEntry {
+        platform: crate::PLATFORM.into(),
+        unique_id: "stamplc:ventilation:defrost_state_vr".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", old, "ventilation_defrosting_vr", |_| false)
+        .unwrap();
     crate::start(
         &hass,
         PlcNodesConfig {
@@ -461,11 +474,13 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         },
     )
     .unwrap();
-    // The entities exist before the node has said anything.
+    // The entities exist before the node has said anything, apart from those only some
+    // models have.
     assert_eq!(
         state(&hass, "sensor.ventilation_supply_air_temperature").as_deref(),
         Some("unavailable")
     );
+    assert!(state(&hass, "sensor.ventilation_defrosting").is_none());
     // Firmware serving is off here (port 0), but network settings are not tied to it.
     assert!(hass.services().has("plc_nodes", "settings"));
     assert!(!hass.services().has("plc_nodes", "update_firmware"));
@@ -492,6 +507,16 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
     assert_eq!(
         state(&hass, "sensor.ventilation_outdoor_air_temperature").as_deref(),
         Some("-3.5")
+    );
+    // The unit said it is a VTC 700: its defrosting entity comes, the VR/VTR one goes.
+    until("the VTC's defrosting", || {
+        state(&hass, "sensor.ventilation_defrosting").filter(|s| s == "Not defrosting")
+    })
+    .await;
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id.ends_with(":defrost_state_vr"))
+            .is_empty()
     );
     assert_eq!(
         state(&hass, "select.ventilation_fan_level").as_deref(),

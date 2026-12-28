@@ -739,6 +739,7 @@ fn plain(key: &str, register: u16, table: profile::TableName) -> RegisterDef {
         writable: false,
         persistent: false,
         diagnostic: true,
+        models: Vec::new(),
     }
 }
 

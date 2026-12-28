@@ -171,6 +171,11 @@ pub struct RegisterDef {
     pub persistent: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub diagnostic: bool,
+    /// Only on these models, as the profile's `identify` names them; empty = every model. A
+    /// register that only some models have becomes an entity once the device has said it is
+    /// one of them, so other models don't get an entity that never changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -188,6 +193,13 @@ pub enum Shape {
 }
 
 impl RegisterDef {
+    /// Whether the register applies to this model. One that names models applies only once the
+    /// model is known.
+    pub fn fits(&self, model: Option<&str>) -> bool {
+        self.models.is_empty()
+            || model.is_some_and(|m| self.models.iter().any(|x| x.eq_ignore_ascii_case(m)))
+    }
+
     pub fn shape(&self) -> Shape {
         let bits = matches!(self.table, TableName::Coil | TableName::Discrete);
         if bits && self.writable {
@@ -403,7 +415,15 @@ impl Resolved {
             d.precision = None;
             d.icon = None;
             d.diagnostic = false;
+            d.models.clear();
         }
+        r
+    }
+
+    /// Only the registers that apply to `model`, from `identify`.
+    pub fn for_model(&self, model: Option<&str>) -> Self {
+        let mut r = self.clone();
+        r.registers.retain(|d| d.fits(model));
         r
     }
 
@@ -425,6 +445,20 @@ impl Resolved {
             return Err("nothing to read: give a profile or a list of registers".into());
         }
         validate(&registers, offset)?;
+        let identify = profile.and_then(|p| p.identify.clone());
+        for r in &registers {
+            if let Some(m) = r.models.iter().find(|m| {
+                !identify
+                    .as_ref()
+                    .is_some_and(|i| i.values.values().any(|v| v.eq_ignore_ascii_case(m)))
+            }) {
+                return Err(format!(
+                    "register `{}` is only for the model `{m}`, which the profile's `identify` \
+                     doesn't name",
+                    r.key
+                ));
+            }
+        }
         if !allow_persistent && let Some(r) = registers.iter().find(|r| r.writable && r.persistent)
         {
             return Err(format!(
@@ -438,7 +472,7 @@ impl Resolved {
             offset,
             max_block: profile.map_or_else(default_max_block, |p| p.max_block),
             max_gap: profile.map_or_else(default_max_gap, |p| p.max_gap),
-            identify: profile.and_then(|p| p.identify.clone()),
+            identify,
         })
     }
 

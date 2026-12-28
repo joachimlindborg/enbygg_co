@@ -347,10 +347,12 @@ A **profile** says which registers a device has and what they mean
 (`crates/enbygg-modbus/profiles/*.toml`). The first one is for Systemair residential units with the
 older control board (VR, VTC, VTR, VSR; the "Modbus for Residential units" manual): fan level as a
 select (Off, Low, Normal, High, Auto), fan speeds and the airflow set for each level, the five
-temperatures, the temperature set point, heaters, the rotor's status, defrosting (VTC and VR/VTR
-units each have their own register), filter days and alarms. The plugin reads the model register first ("the device says it is a VTC
-700"). Only the fan level is writable, and the profile never writes the register that saves
-settings to the unit's EEPROM.
+temperatures, the temperature set point, heaters, the rotor's status, defrosting, filter days and
+alarms. The plugin reads the model register first ("the device says it is a VTC 700"). A register
+only some models have says so (`models = ["VTC 300", "VTC 700"]`, names from the profile's
+`identify`), and becomes an entity only on those: a VTC and a VR each get the defrosting entity
+that works on them, not one that never changes. Only the fan level is writable, and the profile
+never writes the register that saves settings to the unit's EEPROM.
 
 No profile yet? List registers in the config, with the same fields:
 

@@ -244,19 +244,23 @@ bit = 0
 device_class = "running"
 diagnostic = true
 
-# Defrosting: VTC units use 651, VR and VTR units 671. Each shows nothing useful on the other.
+# Defrosting: VTC units use 651, VR and VTR units 671. Each becomes an entity only on the models
+# that have it.
 
 [[register]]
 key = "defrost_state"
-name = "Defrosting (VTC)"
+name = "Defrosting"
 register = 651
+models = ["VTC 200", "VTC 300", "VTC 700"]
 icon = "mdi:snowflake-melt"
 values = { 0 = "Not defrosting", 1 = "Reduced flow", 2 = "Bypass", 3 = "Stopped", 4 = "Defrost error" }
 
 [[register]]
 key = "defrost_state_vr"
-name = "Defrosting (VR/VTR)"
+name = "Defrosting"
 register = 671
+# The manual lists 671 for VR and VTR units; it doesn't say which register VSR units use.
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
 icon = "mdi:snowflake-melt"
 values = { 0 = "Inactive", 1 = "Low temperature", 2 = "Defrosting" }
 

@@ -223,6 +223,8 @@ fn a_vtc_700_becomes_entities() {
     assert_eq!(on(&h, "filter_alarm"), Some(true));
     assert_eq!(on(&h, "fan_alarm"), Some(false));
     assert_eq!(text(&h, "defrost_state").as_deref(), Some("Not defrosting"));
+    // A VTC defrosts with 651; VR and VTR units' 671 would never change here.
+    assert!(!h.entities.contains_key("defrost_state_vr"));
     assert!(h.entities["supply_fan_output"].diagnostic);
     assert_eq!(h.entities["fan_level"].name, "Systemair VTC 700 fan level");
     assert_eq!(lower_first("CO2 level"), "CO2 level");
@@ -302,6 +304,11 @@ fn a_vr_700_shows_its_rotor_set_point_and_airflows() {
     assert_eq!(h.number("supply_airflow_high"), Some(220.0));
     assert_eq!(text(&h, "airflow_unit").as_deref(), Some("l/s"));
     assert_eq!(text(&h, "defrost_state_vr").as_deref(), Some("Inactive"));
+    assert_eq!(
+        h.entities["defrost_state_vr"].name,
+        "Systemair VR 700 defrosting"
+    );
+    assert!(!h.entities.contains_key("defrost_state"));
     assert_eq!(h.number("outdoor_temperature"), Some(-2.8));
     // The rotor alarm and the emergency thermostat are their own bits of 801.
     unit.holding.insert(800, 0b1000_1001);

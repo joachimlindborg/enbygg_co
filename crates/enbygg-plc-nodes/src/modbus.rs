@@ -234,13 +234,18 @@ enum Ent {
 /// A device and its entities.
 pub(crate) struct BusDevice {
     pub cfg: ModbusDevice,
+    dev: usize,
+    device: DeviceInfo,
+    shared: Weak<Mutex<Inner>>,
     entities: BTreeMap<String, Ent>,
-    /// Register key → entity id, for the node's program.
+    /// Register key → entity id, for the node's program. Registers that only some models have
+    /// are left out, so the message the node keeps doesn't change once the model is known.
     pub entity_ids: BTreeMap<String, String>,
     model_said: bool,
 }
 
-/// Make every device's entities, unavailable until values come.
+/// Make every device's entities, unavailable until values come. Registers that only some
+/// models have wait for the device to say what it is.
 pub(crate) fn add_entities(
     hass: &Hass,
     shared: &Weak<Mutex<Inner>>,
@@ -262,114 +267,178 @@ pub(crate) fn add_entities(
         if let Some(r) = &cfg.room {
             device = device.suggested_area(r);
         }
-        let mut entities = BTreeMap::new();
-        let mut entity_ids = BTreeMap::new();
-        for def in &cfg.registers.registers {
-            let mut info = EntityInfo::new(
-                crate::PLATFORM,
-                &format!("{}:{}:{}", cfg.node.to_lowercase(), cfg.key, def.key),
-            )
-            .name(&format!("{} {}", cfg.name, lower_first(&def.name)))
-            .device(device.clone());
-            if let Some(i) = &def.icon {
-                info = info.icon(i);
-            }
-            if def.diagnostic {
-                info = info.category(EntityCategory::Diagnostic);
-            }
-            let target = || {
-                Arc::new(Target {
-                    dev,
-                    key: def.key.clone(),
-                    shared: shared.clone(),
-                })
-            };
-            let made = match def.shape() {
-                Shape::Number | Shape::Text => {
-                    if let Some(c) = &def.device_class {
-                        info = info.device_class(c);
-                    }
-                    let spec = if def.shape() == Shape::Number {
-                        SensorSpec {
-                            unit_of_measurement: def.unit.clone(),
-                            state_class: Some(match def.state_class.as_deref() {
-                                Some("total") => StateClass::Total,
-                                Some("total_increasing") => StateClass::TotalIncreasing,
-                                _ => StateClass::Measurement,
-                            }),
-                            precision: def.precision.map(usize::from),
-                        }
-                    } else {
-                        SensorSpec::default()
-                    };
-                    sensor::add(hass, info, spec)
-                        .map(Ent::Sensor)
-                        .map_err(|e| e.to_string())
-                }
-                Shape::Binary => {
-                    if let Some(c) = &def.device_class {
-                        info = info.device_class(c);
-                    }
-                    sensor::add_binary(hass, info)
-                        .map(Ent::Binary)
-                        .map_err(|e| e.to_string())
-                }
-                Shape::Select => {
-                    let options = def.options().into_iter().map(|(_, o)| o).collect();
-                    let mut handle = None;
-                    match select::add(hass, info, options, |h| {
-                        handle = Some(h);
-                        target()
-                    }) {
-                        Ok(_) => handle
-                            .map(Ent::Select)
-                            .ok_or_else(|| "no handle".to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
-                Shape::Switch => {
-                    let mut handle = None;
-                    match switch::add(hass, info, |h| {
-                        handle = Some(h);
-                        target()
-                    }) {
-                        Ok(_) => handle
-                            .map(Ent::Switch)
-                            .ok_or_else(|| "no handle".to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
-            };
-            match made {
-                Ok(e) => {
-                    let h = match &e {
-                        Ent::Sensor(h) => h.entity(),
-                        Ent::Binary(h) => h.entity(),
-                        Ent::Select(h) => h.entity(),
-                        Ent::Switch(h) => h.entity(),
-                    };
-                    h.set_unavailable();
-                    entity_ids.insert(def.key.clone(), h.entity_id().to_string());
-                    entities.insert(def.key.clone(), e);
-                }
-                Err(e) => tracing::warn!("plc nodes: {}: cannot make {}: {e}", cfg.name, def.key),
+        let mut d = BusDevice {
+            cfg,
+            dev,
+            device,
+            shared: shared.clone(),
+            entities: BTreeMap::new(),
+            entity_ids: BTreeMap::new(),
+            model_said: false,
+        };
+        let defs: Vec<RegisterDef> = d
+            .cfg
+            .registers
+            .registers
+            .iter()
+            .filter(|r| r.models.is_empty())
+            .cloned()
+            .collect();
+        for def in &defs {
+            if let Some(id) = d.add(hass, def) {
+                d.entity_ids.insert(def.key.clone(), id);
             }
         }
         tracing::info!(
             "plc nodes: {} on {}'s RS-485 bus: {} entities, read every {} s",
-            cfg.name,
-            cfg.node,
-            entities.len(),
-            cfg.poll_ms / 1_000
+            d.cfg.name,
+            d.cfg.node,
+            d.entities.len(),
+            d.cfg.poll_ms / 1_000
         );
-        out.push(BusDevice {
-            cfg,
-            entities,
-            entity_ids,
-            model_said: false,
-        });
+        out.push(d);
     }
     out
+}
+
+impl BusDevice {
+    fn unique_id(&self, def: &RegisterDef) -> String {
+        format!(
+            "{}:{}:{}",
+            self.cfg.node.to_lowercase(),
+            self.cfg.key,
+            def.key
+        )
+    }
+
+    /// Make the entity of one register, unavailable until a value comes; its entity id.
+    fn add(&mut self, hass: &Hass, def: &RegisterDef) -> Option<String> {
+        let (dev, cfg) = (self.dev, &self.cfg);
+        let mut info = EntityInfo::new(crate::PLATFORM, &self.unique_id(def))
+            .name(&format!("{} {}", cfg.name, lower_first(&def.name)))
+            .device(self.device.clone());
+        if let Some(i) = &def.icon {
+            info = info.icon(i);
+        }
+        if def.diagnostic {
+            info = info.category(EntityCategory::Diagnostic);
+        }
+        let target = || {
+            Arc::new(Target {
+                dev,
+                key: def.key.clone(),
+                shared: self.shared.clone(),
+            })
+        };
+        let made = match def.shape() {
+            Shape::Number | Shape::Text => {
+                if let Some(c) = &def.device_class {
+                    info = info.device_class(c);
+                }
+                let spec = if def.shape() == Shape::Number {
+                    SensorSpec {
+                        unit_of_measurement: def.unit.clone(),
+                        state_class: Some(match def.state_class.as_deref() {
+                            Some("total") => StateClass::Total,
+                            Some("total_increasing") => StateClass::TotalIncreasing,
+                            _ => StateClass::Measurement,
+                        }),
+                        precision: def.precision.map(usize::from),
+                    }
+                } else {
+                    SensorSpec::default()
+                };
+                sensor::add(hass, info, spec)
+                    .map(Ent::Sensor)
+                    .map_err(|e| e.to_string())
+            }
+            Shape::Binary => {
+                if let Some(c) = &def.device_class {
+                    info = info.device_class(c);
+                }
+                sensor::add_binary(hass, info)
+                    .map(Ent::Binary)
+                    .map_err(|e| e.to_string())
+            }
+            Shape::Select => {
+                let options = def.options().into_iter().map(|(_, o)| o).collect();
+                let mut handle = None;
+                match select::add(hass, info, options, |h| {
+                    handle = Some(h);
+                    target()
+                }) {
+                    Ok(_) => handle
+                        .map(Ent::Select)
+                        .ok_or_else(|| "no handle".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Shape::Switch => {
+                let mut handle = None;
+                match switch::add(hass, info, |h| {
+                    handle = Some(h);
+                    target()
+                }) {
+                    Ok(_) => handle
+                        .map(Ent::Switch)
+                        .ok_or_else(|| "no handle".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        match made {
+            Ok(e) => {
+                let h = match &e {
+                    Ent::Sensor(h) => h.entity(),
+                    Ent::Binary(h) => h.entity(),
+                    Ent::Select(h) => h.entity(),
+                    Ent::Switch(h) => h.entity(),
+                };
+                h.set_unavailable();
+                let id = h.entity_id().to_string();
+                self.entities.insert(def.key.clone(), e);
+                Some(id)
+            }
+            Err(e) => {
+                tracing::warn!("plc nodes: {}: cannot make {}: {e}", cfg.name, def.key);
+                None
+            }
+        }
+    }
+
+    /// The device said what model it is: make the entities only it has, and drop old ones of
+    /// registers it doesn't have (from before profiles said which models have them).
+    fn model_known(&mut self, hass: &Hass, model: Option<&str>) {
+        let defs: Vec<RegisterDef> = self
+            .cfg
+            .registers
+            .registers
+            .iter()
+            .filter(|r| !r.models.is_empty())
+            .cloned()
+            .collect();
+        for def in &defs {
+            if def.fits(model) {
+                if !self.entities.contains_key(&def.key) {
+                    self.add(hass, def);
+                }
+                continue;
+            }
+            let uid = self.unique_id(def);
+            for e in hass
+                .entities()
+                .filter(|e| e.platform == crate::PLATFORM && e.unique_id == uid)
+            {
+                if hass.remove_entity(e.entity_id.as_str()).is_ok() {
+                    tracing::info!(
+                        "plc nodes: removed {}: {} doesn't have it",
+                        e.entity_id,
+                        self.cfg.name
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Whether device `d` is on the node with this id and hello.
@@ -401,7 +470,13 @@ pub(crate) fn bus_message(devices: &[&BusDevice]) -> Json {
 }
 
 /// The node's `values`: states for the entities.
-pub(crate) fn apply_values(devices: &mut [BusDevice], id: &str, hello: &Json, values: &Json) {
+pub(crate) fn apply_values(
+    hass: &Hass,
+    devices: &mut [BusDevice],
+    id: &str,
+    hello: &Json,
+    values: &Json,
+) {
     for d in devices.iter_mut().filter(|d| on_node(d, id, hello)) {
         let v = &values["devices"][d.cfg.key.as_str()];
         let online = v["online"] == true;
@@ -411,18 +486,19 @@ pub(crate) fn apply_values(devices: &mut [BusDevice], id: &str, hello: &Json, va
         {
             d.model_said = true;
             let raw = (model as i64).to_string();
-            let named = d
+            let known = d
                 .cfg
                 .registers
                 .identify
                 .as_ref()
-                .and_then(|i| i.values.get(&raw).cloned())
-                .unwrap_or_else(|| format!("model {raw}"));
+                .and_then(|i| i.values.get(&raw).cloned());
             tracing::info!(
-                "plc nodes: {} answers on {}: {named}",
+                "plc nodes: {} answers on {}: {}",
                 d.cfg.name,
-                d.cfg.node
+                d.cfg.node,
+                known.clone().unwrap_or_else(|| format!("model {raw}"))
             );
+            d.model_known(hass, known.as_deref());
         }
         for def in &d.cfg.registers.registers {
             let Some(e) = d.entities.get(&def.key) else {

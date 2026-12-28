@@ -132,6 +132,8 @@ pub struct Modbus {
     profile: Option<Profile>,
     registers: Vec<RegisterDef>,
     blocks: Vec<Block>,
+    /// The checked registers, before the model is known: some apply only to some models.
+    resolved: Option<Resolved>,
     device_name: Option<String>,
     room: Option<String>,
     model: Option<String>,
@@ -383,9 +385,14 @@ impl Modbus {
         }
         let resolved = Resolved::new(self.profile.as_ref(), extra, offset, self.allow_persistent)?;
         self.offset = resolved.offset;
-        self.blocks = resolved.plan();
-        self.registers = resolved.registers;
+        self.use_registers(&resolved.for_model(None));
+        self.resolved = Some(resolved);
         Ok(())
+    }
+
+    fn use_registers(&mut self, r: &Resolved) {
+        self.blocks = r.plan();
+        self.registers = r.registers.clone();
     }
 
     fn identify(&self) -> Option<&profile::Identify> {
@@ -688,6 +695,14 @@ impl Modbus {
             return;
         }
         self.added = true;
+        // Now that the model is known, add the registers only it has.
+        if let Some(r) = self
+            .resolved
+            .as_ref()
+            .map(|r| r.for_model(self.model.as_deref()))
+        {
+            self.use_registers(&r);
+        }
         let p = self.profile.as_ref();
         let name = self
             .device_name

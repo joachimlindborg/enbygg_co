@@ -330,7 +330,7 @@ impl Inner {
                     return;
                 };
                 let hello = node.hello.clone();
-                modbus::apply_values(&mut self.buses, id, &hello, &v);
+                modbus::apply_values(&self.hass, &mut self.buses, id, &hello, &v);
             }
             "ack" => {
                 let Ok(ack) = serde_json::from_slice::<Json>(payload) else {

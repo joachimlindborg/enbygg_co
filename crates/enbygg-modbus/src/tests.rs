@@ -237,3 +237,59 @@ mod heapless_vec {
         }
     }
 }
+
+mod models {
+    use crate::profile::{self, Resolved};
+
+    const PROFILE: &str = r#"
+name = "Test"
+[identify]
+register = 1
+[identify.values]
+0 = "Small"
+1 = "Big"
+
+[[register]]
+key = "always"
+name = "Always"
+register = 10
+
+[[register]]
+key = "big_only"
+name = "Big only"
+register = 11
+models = ["Big"]
+"#;
+
+    #[test]
+    fn a_register_for_some_models_applies_only_once_one_of_them_is_known() {
+        let p = profile::parse(PROFILE).unwrap();
+        let r = Resolved::new(Some(&p), Vec::new(), None, false).unwrap();
+        let keys = |m: Option<&str>| -> Vec<String> {
+            r.for_model(m)
+                .registers
+                .iter()
+                .map(|d| d.key.clone())
+                .collect()
+        };
+        assert_eq!(keys(None), ["always"]);
+        assert_eq!(keys(Some("Small")), ["always"]);
+        assert_eq!(keys(Some("big")), ["always", "big_only"]);
+        // Nodes keep the list without it: older firmware refuses fields it doesn't know.
+        assert!(r.for_node().registers.iter().all(|d| d.models.is_empty()));
+        let sent = serde_json::to_value(r.for_node()).unwrap();
+        assert!(!sent.to_string().contains("models"));
+    }
+
+    #[test]
+    fn a_model_the_profile_does_not_name_is_refused() {
+        let p = profile::parse(&PROFILE.replace(r#"["Big"]"#, r#"["Huge"]"#)).unwrap();
+        let e = Resolved::new(Some(&p), Vec::new(), None, false).unwrap_err();
+        assert!(e.contains("`big_only`") && e.contains("`Huge`"), "{e}");
+        // Without `identify` nothing could ever say the model.
+        let start = PROFILE.find("[identify]").unwrap();
+        let end = PROFILE.find("[[register]]").unwrap();
+        let p = profile::parse(&format!("{}{}", &PROFILE[..start], &PROFILE[end..])).unwrap();
+        assert!(Resolved::new(Some(&p), Vec::new(), None, false).is_err());
+    }
+}
