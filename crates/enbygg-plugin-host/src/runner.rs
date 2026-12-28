@@ -22,6 +22,7 @@ use enbygg_core::{DeviceInfo, EntityHandle, EntityInfo, Hass, ServiceError, asyn
 use enbygg_plugin::entity::{Command, EntityDesc, EntityState, Kind, StateClass};
 use enbygg_plugin::{Action, Envelope, ErrorKind, Event, Json, Level, Manifest, Tls};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -124,9 +125,16 @@ pub(crate) struct Runner {
     storage: PathBuf,
     factory: Arc<dyn Factory>,
     tx: mpsc::Sender<Msg>,
+    /// The queue the plugin's lights and switches send commands to. Shared, so entities made
+    /// before a failed plugin started again reach the new queue.
+    entity_tx: Arc<Mutex<mpsc::Sender<Msg>>>,
     generation: u64,
     allowed: Vec<(String, String)>,
     entities: HashMap<String, Ent>,
+    /// What each entity was added as, to see a changed name, room or kind after a restart.
+    descs: HashMap<String, EntityDesc>,
+    /// The entities this run of the plugin added (or added again).
+    claimed: HashSet<String>,
     conns: HashMap<u32, Conn>,
     timers: HashMap<u32, AbortHandle>,
     requests: HashMap<u32, AbortHandle>,
@@ -136,6 +144,8 @@ pub(crate) struct Runner {
     warned: HashSet<String>,
     /// Whether anyone still holds the handle that changes or stops it.
     ctl_open: bool,
+    /// Set while the plugin has refused its config and waits for a new one.
+    pub(crate) failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Runner {
@@ -157,10 +167,13 @@ impl Runner {
                 config,
                 storage,
                 factory,
+                entity_tx: Arc::new(Mutex::new(tx.clone())),
                 tx,
                 generation: 0,
                 allowed,
                 entities: HashMap::new(),
+                descs: HashMap::new(),
+                claimed: HashSet::new(),
                 conns: HashMap::new(),
                 timers: HashMap::new(),
                 requests: HashMap::new(),
@@ -168,6 +181,7 @@ impl Runner {
                 next_call: 0,
                 warned: HashSet::new(),
                 ctl_open: true,
+                failed: Arc::default(),
             },
             rx,
         )
@@ -184,6 +198,7 @@ impl Runner {
         loop {
             self.reset_io();
             self.generation += 1;
+            self.claimed.clear();
             let started = Instant::now();
             let outcome = match self.factory.create() {
                 Ok(mut inst) => self.serve(inst.as_mut(), &mut rx, &mut ctl).await,
@@ -200,14 +215,19 @@ impl Runner {
                 // with "not running", and the services say it stopped.
                 Outcome::Failed => {
                     drop(std::mem::replace(&mut rx, mpsc::channel(1).1));
+                    self.failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     let next = match ctl.recv().await {
                         Some(Control::Reconfigure { factory, config }) => Some((factory, config)),
                         Some(Control::Stop) => None,
                         // Nobody can start it again: its services keep saying why it stopped.
                         None => return,
                     };
+                    self.failed
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     if next.is_some() {
                         let (tx, new_rx) = mpsc::channel(QUEUE);
+                        *self.entity_tx.lock() = tx.clone();
                         self.tx = tx;
                         rx = new_rx;
                     }
@@ -246,7 +266,16 @@ impl Runner {
             match next {
                 Some((factory, config)) => {
                     tracing::info!("{}: new config: restarting the plugin", self.instance);
-                    self.manifest = factory.manifest().clone();
+                    let manifest = factory.manifest().clone();
+                    if manifest != self.manifest {
+                        // Another plugin, or a rebuilt one: its old services go, the new ones
+                        // come with offer().
+                        crate::services::withdraw(&self.hass, &self.manifest, &self.instance);
+                        if manifest.id != self.manifest.id {
+                            self.hass.mark_loaded(&manifest.id);
+                        }
+                    }
+                    self.manifest = manifest;
                     self.allowed = allowed(&self.manifest, &config);
                     self.factory = factory;
                     self.config = config;
@@ -423,6 +452,17 @@ impl Runner {
                 }
             }
             Action::RemoveEntity { entity } => self.remove_entity(&entity),
+            Action::EntitiesDone => {
+                let gone: Vec<String> = self
+                    .entities
+                    .keys()
+                    .filter(|k| !self.claimed.contains(*k))
+                    .cloned()
+                    .collect();
+                for key in gone {
+                    self.remove_entity(&key);
+                }
+            }
             Action::Unavailable { entity: None } => {
                 for e in self.entities.values() {
                     e.entity().set_unavailable();
@@ -697,9 +737,19 @@ impl Runner {
             );
             return;
         }
-        if self.entities.contains_key(&desc.key) {
-            // Re-added after a restart: keep the entity and its id.
-            return;
+        if let Some(old) = self.descs.get(&desc.key) {
+            self.claimed.insert(desc.key.clone());
+            if *old == desc {
+                // Re-added after a restart: keep the entity and its id.
+                return;
+            }
+            // Its name, icon, device or kind changed with the config: made again. The registry
+            // entry stays (with the user's changes), unless the domain changed.
+            if old.kind.domain() == domain {
+                self.detach(&desc.key);
+            } else {
+                self.remove_entity(&desc.key);
+            }
         }
         let mut info = EntityInfo::new(
             &self.manifest.id,
@@ -725,7 +775,7 @@ impl Runner {
         }
         let hass = self.hass.clone();
         let proxy = || PluginEntity {
-            tx: self.tx.clone(),
+            tx: self.entity_tx.clone(),
             key: desc.key.clone(),
         };
         let made = match &desc.kind {
@@ -800,7 +850,9 @@ impl Runner {
             Ok(Some(e)) => {
                 self.hass
                     .mark_loaded(&format!("{}.{domain}", self.manifest.id));
-                self.entities.insert(desc.key, e);
+                self.claimed.insert(desc.key.clone());
+                self.entities.insert(desc.key.clone(), e);
+                self.descs.insert(desc.key.clone(), desc);
             }
             Ok(None) => {}
             Err(e) => self.warn_once(
@@ -810,7 +862,42 @@ impl Runner {
         }
     }
 
+    /// Drop an entity's state and its place in its domain, keeping its registry entry, so it
+    /// can be made again with the same id.
+    fn detach(&mut self, key: &str) {
+        self.descs.remove(key);
+        let Some(ent) = self.entities.remove(key) else {
+            return;
+        };
+        let id = ent.entity().entity_id().to_string();
+        self.forget(&ent, &id);
+        self.hass
+            .states()
+            .remove(&id, enbygg_core::Context::default());
+    }
+
+    /// Take an entity out of its domain (the lights, switches, … it answers for).
+    fn forget(&self, ent: &Ent, id: &str) {
+        match ent {
+            Ent::Light(_) => {
+                light::remove(&self.hass, id);
+            }
+            Ent::Switch(_) => {
+                switch::remove(&self.hass, id);
+            }
+            Ent::Select(_) => {
+                select::remove(&self.hass, id);
+            }
+            Ent::Notify(_) => {
+                notify::remove(&self.hass, id);
+            }
+            Ent::Binary(_) | Ent::Sensor(_) => {}
+        }
+    }
+
     fn remove_entity(&mut self, key: &str) {
+        self.descs.remove(key);
+        self.claimed.remove(key);
         let Some(ent) = self.entities.remove(key) else {
             // Not added in this run: an entry an earlier run left in the registry.
             let uid = format!("{}:{key}", self.instance);
@@ -829,21 +916,7 @@ impl Runner {
             return;
         };
         let id = ent.entity().entity_id().to_string();
-        match &ent {
-            Ent::Light(_) => {
-                light::remove(&self.hass, &id);
-            }
-            Ent::Switch(_) => {
-                switch::remove(&self.hass, &id);
-            }
-            Ent::Select(_) => {
-                select::remove(&self.hass, &id);
-            }
-            Ent::Notify(_) => {
-                notify::remove(&self.hass, &id);
-            }
-            Ent::Binary(_) | Ent::Sensor(_) => {}
-        }
+        self.forget(&ent, &id);
         ent.entity().remove();
         tracing::info!("{}: removed {id}", self.instance);
     }
@@ -998,19 +1071,19 @@ pub(crate) fn allowed(manifest: &Manifest, config: &Json) -> Vec<(String, String
 
 /// What a light or switch of a plugin is to the core: commands go into the plugin's queue.
 struct PluginEntity {
-    tx: mpsc::Sender<Msg>,
+    tx: Arc<Mutex<mpsc::Sender<Msg>>>,
     key: String,
 }
 
 impl PluginEntity {
     async fn command(&self, command: Command) -> Result<(), ServiceError> {
-        self.tx
-            .send(Msg::Command {
-                entity: self.key.clone(),
-                command,
-            })
-            .await
-            .map_err(|_| ServiceError::Failed("the plugin is not running".into()))
+        let tx = self.tx.lock().clone();
+        tx.send(Msg::Command {
+            entity: self.key.clone(),
+            command,
+        })
+        .await
+        .map_err(|_| ServiceError::Failed("the plugin is not running".into()))
     }
 }
 

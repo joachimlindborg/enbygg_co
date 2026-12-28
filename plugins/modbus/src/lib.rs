@@ -771,6 +771,13 @@ impl Modbus {
         ctx.add_entity(entity_for(&def, device));
     }
 
+    /// Whether some registers apply only to some models.
+    fn has_model_registers(&self) -> bool {
+        self.resolved
+            .as_ref()
+            .is_some_and(|r| r.registers.iter().any(|d| !d.models.is_empty()))
+    }
+
     /// Remove the entities of registers this model doesn't have, from earlier runs too. Done
     /// only once the model is known: an unknown model removes nothing.
     fn remove_other_models(&self, ctx: &mut Ctx) {
@@ -804,6 +811,10 @@ impl Modbus {
         let (name, device) = self.device();
         for def in &self.registers {
             self.add_register(def, &name, &device, ctx);
+        }
+        // All there, unless registers for a model not yet known are still to come.
+        if self.models_applied || !self.has_model_registers() {
+            ctx.entities_done();
         }
         if self.explore_only {
             return;
@@ -845,6 +856,7 @@ impl Modbus {
         for def in &new {
             self.add_register(def, &name, &device, ctx);
         }
+        ctx.entities_done();
         ctx.info(format!(
             "{name}: {} more entities for the {}",
             new.len(),

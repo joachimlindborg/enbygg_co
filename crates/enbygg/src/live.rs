@@ -157,7 +157,7 @@ impl Live {
         tokio::spawn(async move {
             // Nothing seen yet: the first look compares the text with what the server started
             // with, so an edit made while it was starting is applied too.
-            let mut seen = Some((u64::MAX, std::time::UNIX_EPOCH));
+            let mut seen = vec![Some((u64::MAX, std::time::UNIX_EPOCH))];
             let mut tick = tokio::time::interval(POLL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -169,15 +169,15 @@ impl Live {
                     },
                 };
                 if asked.is_none() {
-                    let now = stamp(&path);
+                    // The file, and the `.wasm` files it names: a rebuilt plugin counts too.
+                    let now = live.stamps(&path);
                     if now == seen {
                         continue;
                     }
                     tokio::time::sleep(SETTLE).await;
-                    seen = stamp(&path);
                 }
                 let result = match std::fs::read_to_string(&path) {
-                    Ok(text) => live.change(text).await,
+                    Ok(text) => live.reload(text).await,
                     Err(e) => Err(format!("{}: {e}", path.display())),
                 };
                 match &result {
@@ -196,6 +196,7 @@ impl Live {
                     }
                     Err(e) => tracing::error!("enbygg.toml: {e}; the running config stays"),
                 }
+                seen = live.stamps(&path);
                 if let Some(reply) = asked {
                     let _ = reply.send(result);
                 }
@@ -203,21 +204,53 @@ impl Live {
         });
     }
 
-    /// Check a new text of `enbygg.toml`, then apply it.
+    /// Check a new text of `enbygg.toml`, then apply it. An unchanged text does nothing.
+    #[cfg(test)]
     pub(crate) async fn change(&mut self, text: String) -> Result<Applied, String> {
         if self.applied_text.as_deref() == Some(text.as_str()) {
             return Ok(Applied::default());
         }
+        self.reload(text).await
+    }
+
+    /// Check `enbygg.toml` and apply what differs from what runs, even if its text is the same:
+    /// a rebuilt `.wasm` restarts its instances, and an instance that refused its config is
+    /// started again.
+    pub(crate) async fn reload(&mut self, text: String) -> Result<Applied, String> {
         let plan = self.check(text)?;
         Ok(self.apply(plan).await)
     }
 
+    /// The times and sizes of `path` and of the `.wasm` files the running config names.
+    fn stamps(&self, path: &Path) -> Vec<Option<(u64, std::time::SystemTime)>> {
+        let mut out = vec![stamp(path)];
+        for t in &self.applied.plugin {
+            if let Some(file) = t.get("wasm").and_then(toml::Value::as_str) {
+                out.push(stamp(&self.config_dir.join(file)));
+            }
+        }
+        out
+    }
+
     /// Everything that could be wrong, before anything changes.
     fn check(&self, text: String) -> Result<Plan, String> {
-        let config: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
+        let config: Config = toml::from_str(&text).map_err(|e| parse_error(&e, &text))?;
         let (plugins, errors) = plugin_instances(&config, &self.config_dir);
         if !errors.is_empty() {
             return Err(errors.join("; "));
+        }
+        for (spec, _) in &plugins {
+            let new = spec.factory.manifest().id.clone();
+            if let Some(p) = self.plugins.get(&spec.id)
+                && p.running.plugin() != new
+            {
+                return Err(format!(
+                    "plugin {}: it ran {} and now names {new}. Give it a new `id`: what the \
+                     old one saved (such as pairing keys) stays with that id",
+                    spec.id,
+                    p.running.plugin()
+                ));
+            }
         }
         #[cfg(feature = "plc-nodes")]
         let modbus = if same(&config.plc_nodes.modbus, &self.applied.plc_nodes.modbus) {
@@ -260,6 +293,12 @@ impl Live {
         let storage = self.storage();
         for (id, (spec, fingerprint)) in std::mem::take(&mut wanted) {
             match self.plugins.get_mut(&id) {
+                Some(p) if p.fingerprint == fingerprint && p.running.failed() => {
+                    p.running.reconfigure(spec.factory, spec.config);
+                    out.done.push(format!(
+                        "plugin {id} started again (it had refused its settings)"
+                    ));
+                }
                 Some(p) if p.fingerprint == fingerprint => {}
                 Some(p) => {
                     p.running.reconfigure(spec.factory, spec.config);
@@ -309,7 +348,11 @@ impl Live {
                     }
                 }
                 None if new.plc_nodes.enabled => {
-                    match crate::start_plc_nodes(&self.hass, &new, &self.config_dir) {
+                    // The broker that runs is the one the server started with: `[mqtt]` only
+                    // changes at the next start.
+                    let mut running = new.clone();
+                    running.mqtt = self.applied.mqtt.clone();
+                    match crate::start_plc_nodes(&self.hass, &running, &self.config_dir) {
                         Ok(plc) => {
                             self.plc = Some(plc);
                             out.done.push("PLC nodes started".into());
@@ -342,6 +385,19 @@ impl Live {
         self.applied = new;
         self.applied_text = Some(plan.text);
         out
+    }
+}
+
+/// A parse error by line and column, without quoting the line: it may hold a password.
+fn parse_error(e: &toml::de::Error, text: &str) -> String {
+    match e.span() {
+        Some(span) => {
+            let before = text.get(..span.start).unwrap_or(text);
+            let line = before.matches('\n').count() + 1;
+            let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+            format!("line {line}, column {column}: {}", e.message().trim())
+        }
+        None => e.message().trim().to_string(),
     }
 }
 
@@ -441,5 +497,67 @@ port = 2
         assert!(a.done.is_empty());
         assert_eq!(a.later.len(), 1);
         assert!(a.later[0].starts_with("[http] changed"), "{:?}", a.later);
+    }
+
+    #[tokio::test]
+    async fn a_mistake_is_placed_by_line_without_quoting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let hass = Hass::new(enbygg_core::CoreConfig::default());
+        let config: Config = toml::from_str(BASE).unwrap();
+        let mut live = Live::new(&hass, dir.path(), config, Some(BASE.into()), None);
+        let e = live
+            .change(format!(
+                "{BASE}\n[[plugin]]\nuse = \"p1\"\npassword = \"hunter2\n"
+            ))
+            .await
+            .unwrap_err();
+        assert!(!e.contains("hunter2"), "{e}");
+        assert!(e.starts_with("line 19,"), "{e}");
+    }
+
+    #[cfg(feature = "modbus")]
+    #[tokio::test]
+    async fn another_plugin_under_the_same_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hass = Hass::new(enbygg_core::CoreConfig::default());
+        enbygg_core::domains::setup(&hass);
+        let config: Config = toml::from_str(BASE).unwrap();
+        let mut live = Live::new(&hass, dir.path(), config.clone(), Some(BASE.into()), None);
+        let (specs, _) = plugin_instances(&config, dir.path());
+        live.start_plugins(specs);
+        let e = live
+            .change(BASE.replacen("use = \"p1\"", "use = \"modbus\"", 1))
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("plugin a: it ran p1 and now names modbus"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reloading_the_same_text_starts_a_plugin_that_refused_its_settings() {
+        let text = format!("{BASE}\n[[plugin]]\nuse = \"p1\"\nid = \"bad\"\n");
+        let dir = tempfile::tempdir().unwrap();
+        let hass = Hass::new(enbygg_core::CoreConfig::default());
+        enbygg_core::domains::setup(&hass);
+        let config: Config = toml::from_str(&text).unwrap();
+        let mut live = Live::new(&hass, dir.path(), config.clone(), Some(text.clone()), None);
+        let (specs, errors) = plugin_instances(&config, dir.path());
+        assert!(errors.is_empty(), "{errors:?}");
+        live.start_plugins(specs);
+        // p1 with no host refuses its config.
+        for _ in 0..100 {
+            if live.plugins["bad"].running.failed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(live.plugins["bad"].running.failed());
+        let a = live.reload(text).await.unwrap();
+        assert_eq!(
+            a.done,
+            ["plugin bad started again (it had refused its settings)"]
+        );
     }
 }

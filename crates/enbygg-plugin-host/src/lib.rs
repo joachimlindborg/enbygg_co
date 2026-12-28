@@ -59,6 +59,8 @@ pub fn instance_id(text: &str) -> String {
 pub struct Running {
     ctl: tokio::sync::mpsc::UnboundedSender<runner::Control>,
     done: tokio::task::JoinHandle<()>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    plugin: String,
 }
 
 impl Running {
@@ -68,6 +70,16 @@ impl Running {
         let _ = self
             .ctl
             .send(runner::Control::Reconfigure { factory, config });
+    }
+
+    /// Whether the plugin refused its config and waits for a new one.
+    pub fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The id of the plugin it runs (`p1`, `modbus`, …).
+    pub fn plugin(&self) -> &str {
+        &self.plugin
     }
 
     /// Stop the instance for good and wait until it has: its entities turn unavailable and its
@@ -84,10 +96,17 @@ pub fn start(hass: &Hass, spec: InstanceSpec, storage_dir: &Path) -> Running {
     let storage = storage_dir.join(format!("enbygg.plugin.{id}"));
     let m = spec.factory.manifest();
     tracing::info!("{id}: starting plugin {} {}", m.name, m.version);
+    let plugin = m.id.clone();
     let (runner, rx) = runner::Runner::new(hass.clone(), id, spec.factory, spec.config, storage);
+    let failed = runner.failed.clone();
     let (ctl, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
     let done = tokio::spawn(runner.run(rx, ctl_rx));
-    Running { ctl, done }
+    Running {
+        ctl,
+        done,
+        failed,
+        plugin,
+    }
 }
 
 #[cfg(test)]
