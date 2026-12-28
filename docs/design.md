@@ -90,7 +90,7 @@ Python integrations in-process.
 | `enbygg-plugin` | Plugin SDK: events, actions, typed entities, test harness, WebAssembly export (§6) | done |
 | `enbygg-plugin-host` | Runs plugins natively or in wasmi; manifest-checked network, pinned TLS, supervision (§6) | done |
 | `plugins/p1`, `plugins/dirigera`, `plugins/hue`, `plugins/shelly`, `plugins/mqtt`, `plugins/ntfy` | Plugins: P1/HAN meters, IKEA DIRIGERA, Philips Hue, Shelly, MQTT discovery devices, ntfy notifications (§6) | done |
-| `plugins/zwave`, `enbygg-zwave` | Z-Wave through a USB stick: our own Serial API and command classes, without Z-Wave JS; the protocol crate has no I/O (§6) | done (no inclusion or security yet) |
+| `plugins/zwave`, `enbygg-zwave` | Z-Wave through a USB stick: our own Serial API and command classes, without Z-Wave JS; the protocol crate has no I/O (§6) | done (no security yet) |
 | `plugins/modbus`, `enbygg-modbus` | Modbus devices from profiles, and the Modbus protocol without I/O or `std` (also for ESP32 firmware) (§6) | done |
 | `enbygg-ids` | Entity ids and slugs, shared by the kernel and the rules languages (so the languages build without the kernel) | done |
 | `enbygg-rules-wasm` | The rules engine for the browser (the docs site's playground) | done |
