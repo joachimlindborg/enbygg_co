@@ -258,13 +258,39 @@ The older `[[dirigera]] host = "…"` form still works.
 [[plugin]]
 use = "hue"
 host = "192.168.1.30"   # the Hue Bridge
+# key = "…"             # an application key the bridge already gave out, instead of the button
 ```
 
 On first start, press the round link button on the bridge when the log asks. enbygg gets its own
-key, so the Hue app and other systems paired with the bridge keep working. Lights (on/off,
-brightness, colour temperature), motion, temperature, light level and contact sensors, batteries
-and dimmer buttons appear with their Hue names and rooms, and change live over the bridge's event
-stream. Tested against recorded API responses, not yet against a real bridge.
+key, so the Hue app and other systems paired with the bridge keep working. If the button can't be
+used, set `key` to an application key the bridge already handed out, to another app or an earlier
+install (the `username` of the bridge's v1 API, which also works for v2). enbygg then skips
+pairing; if the bridge refuses the key, the plugin stops and says so rather than asking for the
+button. The bridge needs the local API v2: the square Hue Bridge (v2) with current firmware. Lights
+(on/off, brightness, colour temperature), motion, temperature, light level and contact sensors,
+batteries and dimmer buttons appear with their Hue names and rooms, and change live over the
+bridge's event stream. Tested against recorded API responses, not yet against a real bridge.
+
+#### The round, first-generation bridge (`use = "hue-v1"`)
+
+The first Hue Bridge (round, model BSB001) stopped getting updates in 2020 and only has the older
+v1 API, over plain HTTP. If `hue` finds one, it stops and says to use this plugin instead:
+
+```toml
+[[plugin]]
+use = "hue-v1"
+host = "192.168.1.207"  # the round Hue Bridge
+# key = "…"             # an application key the bridge already gave out, instead of the button
+# poll = 5              # seconds between readings
+```
+
+Pairing and `key` work as for `hue`. The bridge has no event stream, so enbygg reads lights and
+sensors every `poll` seconds (rooms once a minute) and sends only what changed; a motion sensor
+can show motion up to that long after it happened. Lights (on/off, brightness, colour
+temperature), Hue motion sensors with their temperature and light level, contact sensors,
+batteries and dimmer and Tap buttons appear with their Hue names and rooms. The bridge's own
+Daylight sensor and sensors made by apps are left out. Tested against replies recorded from a
+BSB001 on firmware 01043155 (API 1.16.0).
 
 ### Ngenic Tune (`use = "ngenic"`)
 

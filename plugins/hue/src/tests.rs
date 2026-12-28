@@ -2,7 +2,7 @@
 
 use enbygg_plugin::entity::{Command, EntityState, Kind};
 use enbygg_plugin::testing::Harness;
-use enbygg_plugin::{Action, Event, HttpRequest, Response};
+use enbygg_plugin::{Action, ErrorKind, Event, HttpRequest, NetError, Response};
 use serde_json::{Value, json};
 
 use crate::Hue;
@@ -363,4 +363,224 @@ fn a_refused_key_pairs_again_and_a_lost_stream_reconnects() {
     assert_eq!(reqs.last().unwrap().1.url, "https://192.168.1.30/api");
     assert_eq!(h.stored.as_ref().unwrap()["key"], Value::Null);
     assert_eq!(h.stored.as_ref().unwrap()["certificate"], json!(CERT));
+}
+
+#[test]
+fn a_key_in_the_config_is_used_without_pairing() {
+    let mut h = H::new();
+    h.start(json!({"host": "192.168.1.30", "key": " old-app-key "}));
+    // No pairing: straight to the event stream, the certificate pinned on first use.
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Http { .. })));
+    let Some(Action::Connect { conn, tls, .. }) = h
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::Connect { .. }))
+        .cloned()
+    else {
+        panic!("no connect")
+    };
+    assert_eq!(tls.unwrap().pin, None);
+    h.send(Event::Connected {
+        conn,
+        certificate: Some(CERT.into()),
+    });
+    let Some(Action::Send { data, .. }) = h.actions.last().cloned() else {
+        panic!("no stream request")
+    };
+    let req = String::from_utf8(data).unwrap();
+    assert!(
+        req.contains("hue-application-key: old-app-key\r\n"),
+        "{req}"
+    );
+    // The certificate is saved; the key stays in enbygg.toml only.
+    let stored = h.stored.clone().unwrap();
+    assert_eq!(stored["certificate"], json!(CERT));
+    assert_eq!(stored["key"], Value::Null);
+
+    let mut seen = 0;
+    h.send(Event::Received {
+        conn,
+        data: b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec(),
+    });
+    let reqs = http(&h, &mut seen);
+    assert!(
+        reqs[0]
+            .1
+            .headers
+            .contains(&("hue-application-key".into(), "old-app-key".into()))
+    );
+    reply(&mut h, reqs[0].0, 200, &resources());
+    assert!(h.entities.keys().any(|k| k.contains(BULB)));
+}
+
+#[test]
+fn a_key_in_the_config_wins_over_a_paired_one() {
+    let mut h = H::new();
+    h.stored = Some(json!({"key": "paired-key", "client_key": "ck", "certificate": CERT}));
+    h.start(json!({"host": "192.168.1.30", "key": "old-app-key"}));
+    let Some(Action::Connect { conn, tls, .. }) = h
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::Connect { .. }))
+        .cloned()
+    else {
+        panic!("no connect")
+    };
+    assert_eq!(tls.unwrap().pin.as_deref(), Some(CERT));
+    h.send(Event::Connected {
+        conn,
+        certificate: Some(CERT.into()),
+    });
+    let Some(Action::Send { data, .. }) = h.actions.last().cloned() else {
+        panic!("no stream request")
+    };
+    assert!(
+        String::from_utf8(data)
+            .unwrap()
+            .contains("hue-application-key: old-app-key\r\n")
+    );
+}
+
+#[test]
+fn a_refused_config_key_stops_instead_of_pairing() {
+    let mut h = H::new();
+    h.start(json!({"host": "192.168.1.30", "key": "wrong-key"}));
+    let conn = h.plugin.conn;
+    h.send(Event::Connected {
+        conn,
+        certificate: Some(CERT.into()),
+    });
+    h.send(Event::Received {
+        conn,
+        data: b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
+    });
+    let fail = h.actions.iter().find_map(|a| match a {
+        Action::Fail { message } => Some(message.clone()),
+        _ => None,
+    });
+    assert!(fail.unwrap().contains("refused the `key` in enbygg.toml"));
+    assert!(
+        !h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Http { http, .. } if http.url.ends_with("/api")))
+    );
+}
+
+#[test]
+fn a_key_that_could_break_a_header_is_refused() {
+    let mut h = H::new();
+    h.start(json!({"host": "192.168.1.30", "key": "abc\r\nX-Evil: 1"}));
+    assert!(h.actions.iter().any(|a| matches!(a, Action::Fail { .. })));
+    assert!(
+        !h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Connect { .. }))
+    );
+}
+
+/// `GET /api/config` as the round bridge answers it, without a key.
+fn round_bridge_config() -> Value {
+    json!({"name": "Hue Bridge", "datastoreversion": "59", "swversion": "01043155",
+           "apiversion": "1.16.0", "mac": "00:17:88:aa:bb:cc", "bridgeid": "001788FFFEAABBCC",
+           "factorynew": false, "replacesbridgeid": null, "modelid": "BSB001"})
+}
+
+fn probes(h: &H) -> Vec<u32> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http { request, http } if http.url == "http://192.168.1.207/api/config" => {
+                Some(*request)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_first_generation_bridge_points_to_hue_v1() {
+    let mut h = H::new();
+    h.start(json!({"host": "192.168.1.207", "key": "app-key"}));
+    let conn = h.plugin.conn;
+    assert!(probes(&h).is_empty(), "nothing extra while things work");
+    // The round bridge has no HTTPS.
+    h.send(Event::Closed {
+        conn,
+        error: Some(NetError::new(
+            ErrorKind::Io,
+            "192.168.1.207:443: connection refused",
+        )),
+    });
+    let probe = probes(&h);
+    assert_eq!(probe.len(), 1);
+    let (_, r) = h
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http { request, http } if *request == probe[0] => {
+                Some((*request, http.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(r.tls.is_none() && r.headers.iter().all(|(k, _)| k != "hue-application-key"));
+    reply(&mut h, probe[0], 200, &round_bridge_config());
+    let fail = h.actions.iter().find_map(|a| match a {
+        Action::Fail { message } => Some(message.clone()),
+        _ => None,
+    });
+    let fail = fail.unwrap();
+    assert!(fail.contains("first-generation"), "{fail}");
+    assert!(fail.contains("use = \"hue-v1\""), "{fail}");
+    // Stopped: no more reconnecting.
+    let before = h.actions.len();
+    h.advance(120_000);
+    assert!(
+        !h.actions[before..]
+            .iter()
+            .any(|a| matches!(a, Action::Connect { .. }))
+    );
+}
+
+#[test]
+fn a_square_bridge_that_fails_is_asked_once_and_kept() {
+    let mut h = H::new();
+    h.start(json!({"host": "192.168.1.207"}));
+    let mut seen = 0;
+    let (id, _) = http(&h, &mut seen).remove(0);
+    h.send(Event::Response {
+        request: id,
+        result: Err(NetError::new(ErrorKind::Timeout, "timed out")),
+    });
+    let probe = probes(&h);
+    assert_eq!(probe.len(), 1, "pairing failed: which bridge is it?");
+    let mut config = round_bridge_config();
+    config["modelid"] = json!("BSB002");
+    config["apiversion"] = json!("1.68.0");
+    reply(&mut h, probe[0], 200, &config);
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Fail { .. })));
+    // Pairing goes on, and isn't followed by another probe.
+    h.advance(30_000);
+    let (id, r) = http(&h, &mut seen)
+        .into_iter()
+        .find(|(_, r)| r.url == "https://192.168.1.207/api")
+        .unwrap();
+    assert_eq!(r.method, "POST");
+    h.send(Event::Response {
+        request: id,
+        result: Err(NetError::new(ErrorKind::Timeout, "timed out")),
+    });
+    assert_eq!(probes(&h).len(), 1);
+}
+
+#[test]
+fn a_working_bridge_is_never_probed() {
+    let (mut h, _) = connected();
+    let conn = h.plugin.conn;
+    h.send(Event::Closed { conn, error: None });
+    assert!(
+        !h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Http { http, .. } if http.url.ends_with("/api/config")))
+    );
 }

@@ -101,6 +101,8 @@ fn builtin_plugins() -> Vec<Arc<dyn enbygg_plugin_host::Factory>> {
     out.push(enbygg_plugin_host::native::<enbygg_plugin_dirigera::Dirigera>());
     #[cfg(feature = "hue")]
     out.push(enbygg_plugin_host::native::<enbygg_plugin_hue::Hue>());
+    #[cfg(feature = "hue-v1")]
+    out.push(enbygg_plugin_host::native::<enbygg_plugin_hue_v1::HueV1>());
     #[cfg(feature = "modbus")]
     out.push(enbygg_plugin_host::native::<enbygg_plugin_modbus::Modbus>());
     #[cfg(feature = "ntfy")]

@@ -21,6 +21,7 @@ enbygg-plugin-mqtt = { path = "plugins/mqtt" }
 enbygg-plugin-host = { path = "crates/enbygg-plugin-host", default-features = false }
 enbygg-plugin-dirigera = { path = "plugins/dirigera" }
 enbygg-plugin-hue = { path = "plugins/hue" }
+enbygg-plugin-hue-v1 = { path = "plugins/hue-v1" }
 enbygg-history = { path = "crates/enbygg-history" }
 enbygg-plugin-p1 = { path = "plugins/p1" }
 enbygg-modbus = { path = "crates/enbygg-modbus" }

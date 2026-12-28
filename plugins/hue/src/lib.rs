@@ -10,11 +10,20 @@
 //! application key and the bridge's certificate in the instance's saved data. Other apps paired
 //! with the bridge (the Hue app, Home Assistant) are not affected: each has its own key.
 //!
+//! When the button can't be used (a broken button, a bridge out of reach), `key` gives an
+//! application key the bridge already handed out, to another app or an earlier enbygg: the
+//! `username` of the v1 API, which v2 takes as `hue-application-key`. It is used instead of
+//! pairing, and kept only in `enbygg.toml`.
+//!
 //! - `POST /api` with `{"devicetype": …}` returns a key once the button was pressed
 //!   (error 101 until then).
 //! - `GET /clip/v2/resource` lists every resource: devices, rooms, lights, sensors.
 //! - `GET /eventstream/clip/v2` streams changes as server-sent events.
 //! - `PUT /clip/v2/resource/light/{id}` controls a light.
+//!
+//! The round, first-generation bridge (BSB001) only has the v1 API, over plain HTTP. When the
+//! bridge can't be reached over HTTPS or has no v2 API, the plugin reads `GET /api/config` over
+//! HTTP once, which needs no key, and stops with a pointer to the `hue-v1` plugin if it is one.
 //!
 //! Lights (on/off, brightness, colour temperature), motion, temperature, light level, contact
 //! sensors, batteries and button presses become entities, named as in the Hue app and in their
@@ -59,7 +68,11 @@ enum Pending {
     Pair,
     Resources,
     Health,
-    Put { light: String },
+    /// `GET http://<host>/api/config`: which bridge this is.
+    Probe,
+    Put {
+        light: String,
+    },
 }
 
 #[derive(Default)]
@@ -67,6 +80,8 @@ pub struct Hue {
     host: String,
     port: u16,
     key: Option<String>,
+    /// The key is `key` from `enbygg.toml`, not one from pairing.
+    configured: bool,
     client_key: Option<String>,
     pin: Option<String>,
     phase: Phase,
@@ -78,6 +93,8 @@ pub struct Hue {
     descs: BTreeMap<String, EntityDesc>,
     backoff_ms: u64,
     announced: bool,
+    /// The bridge model was asked for, after the first failure.
+    probed: bool,
 }
 
 impl Plugin for Hue {
@@ -85,9 +102,16 @@ impl Plugin for Hue {
         Manifest::new("hue", "Philips Hue", env!("CARGO_PKG_VERSION"))
             .description("Philips Hue lights and sensors through a Hue Bridge's local API")
             .network("{host}:{port=443}")
+            // Only for `GET /api/config`, to tell a first-generation bridge.
+            .network("{host}:80")
             .domains(&["light", "sensor", "binary_sensor"])
             .config("host", true, "the Hue Bridge's address")
             .config("port", false, "the bridge's HTTPS port (default 443)")
+            .config(
+                "key",
+                false,
+                "an application key the bridge already gave out, instead of pressing its link button",
+            )
     }
 
     fn handle(&mut self, event: Event, ctx: &mut Ctx) {
@@ -156,6 +180,20 @@ impl Hue {
         self.pin = text("certificate");
         self.key = text("key");
         self.client_key = text("client_key");
+        if let Some(key) = config_str(config, "key").map(|k| k.trim().to_string()) {
+            // Goes into a header: refuse anything that could break out of it.
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                self.stop(
+                    ctx,
+                    "`key` must be the bridge's application key: letters, digits and `-`, as \
+                     the bridge gave it out",
+                );
+                return;
+            }
+            self.key = Some(key);
+            self.configured = true;
+            self.client_key = None;
+        }
         if self.key.is_some() {
             self.connect(ctx);
         } else {
@@ -164,7 +202,13 @@ impl Hue {
     }
 
     fn save(&self, ctx: &mut Ctx) {
-        ctx.store(json!({"key": self.key, "client_key": self.client_key, "certificate": self.pin}));
+        // A key from `enbygg.toml` stays there, not in the saved data too.
+        let key = if self.configured {
+            None
+        } else {
+            self.key.clone()
+        };
+        ctx.store(json!({"key": key, "client_key": self.client_key, "certificate": self.pin}));
     }
 
     fn stop(&mut self, ctx: &mut Ctx, message: impl Into<String>) {
@@ -233,6 +277,7 @@ impl Hue {
                 return;
             }
             Err(e) => {
+                self.probe(ctx);
                 ctx.warn(format!("{e}; retrying pairing in 30 s"));
                 ctx.timer(T_PAIR, 30_000);
                 return;
@@ -295,6 +340,19 @@ impl Hue {
     }
 
     fn unauthorized(&mut self, ctx: &mut Ctx) {
+        if self.configured {
+            // Pairing would need the button this setting is there to avoid.
+            self.stop(
+                ctx,
+                format!(
+                    "the Hue Bridge at {} refused the `key` in enbygg.toml: check that it is \
+                     the bridge's application key (the v1 API's `username`) and has not been \
+                     deleted from the bridge",
+                    self.host
+                ),
+            );
+            return;
+        }
         ctx.warn("the Hue Bridge refused enbygg's key; pairing again");
         self.key = None;
         self.client_key = None;
@@ -313,6 +371,40 @@ impl Hue {
             self.host
         );
         self.stop(ctx, message);
+    }
+
+    // Telling a first-generation bridge.
+
+    /// Ask the bridge what it is, once: only when HTTPS or the v2 API failed before the
+    /// plugin ever got running, so a working bridge never sees this request.
+    fn probe(&mut self, ctx: &mut Ctx) {
+        if self.probed {
+            return;
+        }
+        self.probed = true;
+        self.next_request = self.next_request.wrapping_add(1);
+        let id = self.next_request;
+        self.pending.insert(id, Pending::Probe);
+        let url = format!("http://{}/api/config", self.host);
+        ctx.http(id, HttpRequest::new("GET", url));
+    }
+
+    fn probe_reply(&mut self, result: Result<Response, NetError>, ctx: &mut Ctx) {
+        let Some(config) = result.ok().filter(Response::ok).and_then(|r| r.json()) else {
+            // Not answering on port 80 either: ask again after the next failure.
+            self.probed = false;
+            return;
+        };
+        let text = |k: &str| config.get(k).and_then(Value::as_str).unwrap_or_default();
+        if text("modelid") == "BSB001" {
+            let message = format!(
+                "the Hue Bridge at {} is a first-generation (round) bridge, which only has the \
+                 older v1 API (version {}). Use `use = \"hue-v1\"` for it instead of `hue`",
+                self.host,
+                text("apiversion"),
+            );
+            self.stop(ctx, message);
+        }
     }
 
     // The event stream.
@@ -373,12 +465,16 @@ impl Hue {
             self.certificate_changed(ctx);
             return;
         }
+        if !self.announced {
+            self.probe(ctx);
+        }
         let why = error.map_or("the event stream ended".to_string(), |e| e.message);
         if self.phase == Phase::Running || self.backoff_ms == 1_000 {
             ctx.warn(format!("{why}; reconnecting"));
         }
         self.phase = Phase::Connecting;
-        self.pending.retain(|_, p| matches!(p, Pending::Put { .. }));
+        self.pending
+            .retain(|_, p| matches!(p, Pending::Put { .. } | Pending::Probe));
         ctx.cancel_timer(T_HEALTH);
         ctx.all_unavailable();
         ctx.timer(T_RECONNECT, self.backoff_ms);
@@ -433,6 +529,10 @@ impl Hue {
     }
 
     fn response(&mut self, p: Pending, result: Result<Response, NetError>, ctx: &mut Ctx) {
+        if p == Pending::Probe {
+            self.probe_reply(result, ctx);
+            return;
+        }
         if p != Pending::Pair
             && let Ok(r) = &result
             && matches!(r.status, 401 | 403)
@@ -476,6 +576,7 @@ impl Hue {
                     self.closed(Some(e), ctx);
                 }
             },
+            Pending::Probe => {}
             Pending::Put { light } => {
                 // Hue reports a partial failure as 207 with an `errors` list.
                 let errors = |r: &Response| {
