@@ -217,6 +217,7 @@ dependencies = [
  "enbygg-plugin-dirigera",
  "enbygg-plugin-host",
  "enbygg-plugin-hue",
+ "enbygg-plugin-hue-v1",
  "enbygg-plugin-modbus",
  "enbygg-plugin-mqtt",
  "enbygg-plugin-ntfy",
@@ -409,6 +410,14 @@ dependencies = [
 
 [[package]]
 name = "enbygg-plugin-hue"
+version = "0.1.0"
+dependencies = [
+ "enbygg-plugin",
+ "serde_json",
+]
+
+[[package]]
+name = "enbygg-plugin-hue-v1"
 version = "0.1.0"
 dependencies = [
  "enbygg-plugin",
