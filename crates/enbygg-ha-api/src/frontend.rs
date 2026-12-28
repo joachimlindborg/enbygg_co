@@ -1,6 +1,7 @@
 //! Serving the official HA frontend from a `hass_frontend` directory (the
 //! `home-assistant-frontend` package matching the pinned HA version).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +10,9 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::AppState;
@@ -42,9 +45,17 @@ pub struct Frontend {
     root: PathBuf,
     index_html: String,
     authorize_html: String,
-    /// Frontend files enbygg changed (Home Assistant's links taken out, the sidebar title):
-    /// (path under the frontend directory, gzipped contents). Served in place of the originals.
-    patched: Vec<(String, axum::body::Bytes)>,
+    /// Frontend files enbygg changes (Home Assistant's links taken out, the sidebar title),
+    /// done the first time each is asked for: `dir/name` → the changed file, or `None` when it
+    /// needs no change and is served as it is.
+    patched: Mutex<HashMap<String, Option<Patched>>>,
+}
+
+/// A changed frontend file: gzipped, with an ETag of its contents.
+#[derive(Clone)]
+struct Patched {
+    gz: axum::body::Bytes,
+    etag: String,
 }
 
 impl Frontend {
@@ -55,45 +66,55 @@ impl Frontend {
             root: root.to_path_buf(),
             index_html: crate::brand::rebrand_html(&render_index(&template), false),
             authorize_html: crate::brand::rebrand_html(&authorize, true),
-            patched: patch_files(root),
+            patched: Mutex::default(),
         })
+    }
+
+    /// `dir/name` with Home Assistant's links taken out, if it has any; made once, off the
+    /// async threads.
+    async fn patched(&self, dir: &str, name: &str) -> Option<Patched> {
+        let key = format!("{dir}/{name}");
+        if let Some(p) = self.patched.lock().get(&key) {
+            return p.clone();
+        }
+        let path = self.root.join(dir).join(name);
+        let p = tokio::task::spawn_blocking(move || patch_file(&path))
+            .await
+            .ok()
+            .flatten();
+        self.patched.lock().insert(key, p.clone());
+        p
     }
 }
 
-/// Every JavaScript file of the frontend with Home Assistant's links rewritten
-/// ([`crate::clean`]) or its sidebar title changed.
-fn patch_files(root: &Path) -> Vec<(String, axum::body::Bytes)> {
-    let started = std::time::Instant::now();
-    let mut out = Vec::new();
-    for dir in ["frontend_latest", "frontend_es5"] {
-        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".js") {
-                continue;
-            }
-            let Ok(js) = std::fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            let cleaned = crate::clean::clean(&js);
-            let base = cleaned.as_deref().unwrap_or(&js);
-            let titled = crate::brand::retitle(base);
-            if let Some(text) = titled.or(cleaned) {
-                match gzip(text.as_bytes()) {
-                    Ok(gz) => out.push((format!("{dir}/{name}"), gz.into())),
-                    Err(e) => tracing::warn!("frontend: {dir}/{name}: {e}"),
-                }
-            }
+/// One JavaScript file with Home Assistant's links rewritten ([`crate::clean`]) or its sidebar
+/// title changed; `None` if it needs neither (or can't be read).
+fn patch_file(path: &Path) -> Option<Patched> {
+    let js = std::fs::read_to_string(path).ok()?;
+    let cleaned = crate::clean::clean(&js);
+    let base = cleaned.as_deref().unwrap_or(&js);
+    let text = crate::brand::retitle(base).or(cleaned)?;
+    let gz = match gzip(text.as_bytes()) {
+        Ok(gz) => gz,
+        Err(e) => {
+            tracing::warn!("frontend: {}: {e}", path.display());
+            return None;
         }
-    }
-    tracing::debug!(
-        "frontend: {} files rewritten without Home Assistant's links in {} ms",
-        out.len(),
-        started.elapsed().as_millis()
+    };
+    let mut h = sha2::Sha256::new();
+    h.update(text.as_bytes());
+    let digest = h.finalize();
+    let etag = format!(
+        "\"{}\"",
+        digest[..12]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
-    out
+    Some(Patched {
+        gz: gz.into(),
+        etag,
+    })
 }
 
 fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -103,35 +124,68 @@ fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     z.finish()
 }
 
-/// A patched file: gzipped as kept, or unpacked for the rare client that can't take gzip.
-fn patched_response(gz: axum::body::Bytes, headers: &axum::http::HeaderMap) -> Response {
+/// A changed file: gzipped as kept, or unpacked for the rare client that can't take gzip. Its
+/// ETag lets a browser keep it; the next enbygg version may change it under the same name, so
+/// it is checked each time (a 304 when unchanged).
+fn patched_response(p: Patched, headers: &axum::http::HeaderMap) -> Response {
+    let cache = [
+        (header::ETAG, p.etag.clone()),
+        (header::CACHE_CONTROL, "no-cache".to_string()),
+        (header::VARY, "Accept-Encoding".to_string()),
+    ];
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == p.etag))
+    {
+        return (StatusCode::NOT_MODIFIED, cache).into_response();
+    }
     let gzip_ok = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("gzip"));
-    let js = "text/javascript; charset=utf-8";
+    let js = [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
     if gzip_ok {
-        return (
-            [
-                (header::CONTENT_TYPE, js),
-                (header::CONTENT_ENCODING, "gzip"),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            gz,
-        )
-            .into_response();
+        return (js, cache, [(header::CONTENT_ENCODING, "gzip")], p.gz).into_response();
     }
     use std::io::Read as _;
     let mut text = Vec::new();
-    match flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut text) {
-        Ok(_) => (
-            [
-                (header::CONTENT_TYPE, js),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            text,
-        )
-            .into_response(),
+    match flate2::read::GzDecoder::new(&p.gz[..]).read_to_end(&mut text) {
+        Ok(_) => (js, cache, text).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// A file under `frontend_latest` or `frontend_es5`: changed if it needs to be, else as it is.
+async fn asset(fe: Arc<Frontend>, dir: &'static str, req: Request) -> Response {
+    let rest = req
+        .uri()
+        .path()
+        .strip_prefix(&format!("/{dir}/"))
+        .unwrap_or_default()
+        .to_string();
+    if rest.ends_with(".js")
+        && !rest.contains('/')
+        && !rest.contains("..")
+        && let Some(p) = fe.patched(dir, &rest).await
+    {
+        return patched_response(p, req.headers());
+    }
+    let mut serve = ServeDir::new(fe.root.join(dir))
+        .precompressed_br()
+        .precompressed_gzip();
+    let (mut parts, body) = req.into_parts();
+    let query = parts
+        .uri
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    parts.uri = match format!("/{rest}{query}").parse() {
+        Ok(u) => u,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match serve.try_call(Request::from_parts(parts, body)).await {
+        Ok(r) => r.map(axum::body::Body::new).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -187,8 +241,14 @@ pub fn routes(frontend: Option<Arc<Frontend>>) -> Router<AppState> {
         )
         .route_service("/onboarding.html", file("onboarding.html"))
         .nest_service("/static", dir("static"))
-        .nest_service("/frontend_latest", dir("frontend_latest"))
-        .nest_service("/frontend_es5", dir("frontend_es5"))
+        .route("/frontend_latest/{*path}", {
+            let fe = fe.clone();
+            get(move |req: Request| asset(fe.clone(), "frontend_latest", req))
+        })
+        .route("/frontend_es5/{*path}", {
+            let fe = fe.clone();
+            get(move |req: Request| asset(fe.clone(), "frontend_es5", req))
+        })
         .route("/manifest.json", get(manifest))
         .route("/", get(index))
         .route(
@@ -199,15 +259,6 @@ pub fn routes(frontend: Option<Arc<Frontend>>) -> Router<AppState> {
             "/.well-known/change-password",
             get(|| async { Redirect::to("/profile") }),
         );
-    for (path, gz) in fe.patched.clone() {
-        router = router.route(
-            &format!("/{path}"),
-            get(move |headers: axum::http::HeaderMap| {
-                let gz = gz.clone();
-                async move { patched_response(gz, &headers) }
-            }),
-        );
-    }
     for name in [
         "service_worker.js",
         "sw-modern.js",
@@ -434,5 +485,26 @@ mod tests {
         );
         assert_eq!(p["config"]["require_admin"], true);
         assert_eq!(p["lovelace"]["show_in_sidebar"], true);
+    }
+
+    #[test]
+    fn a_changed_file_is_kept_by_the_browser_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.js");
+        std::fs::write(&path, r#"a="https://www.home-assistant.io/docs/energy/";"#).unwrap();
+        let p = patch_file(&path).unwrap();
+        // Files without Home Assistant's links are served as they are.
+        std::fs::write(dir.path().join("y.js"), "let a = 1;").unwrap();
+        assert!(patch_file(&dir.path().join("y.js")).is_none());
+
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let r = patched_response(p.clone(), &h);
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::ETAG], p.etag.as_str());
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
+        h.insert(header::IF_NONE_MATCH, p.etag.parse().unwrap());
+        let r = patched_response(p, &h);
+        assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
     }
 }

@@ -167,6 +167,10 @@ fn home_assistant_help_links_go_to_pages_that_exist() {
     }
     assert_eq!(for_ha("/integrations/hue/"), "/docs/guide/plugins/hue");
     assert_eq!(
+        for_ha("/contributors/core/entities/sensor/"),
+        "/docs/guide/history"
+    );
+    assert_eq!(
         for_ha("/integrations/zha/"),
         "/docs/guide/plugins/zigbee2mqtt"
     );

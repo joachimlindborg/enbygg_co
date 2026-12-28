@@ -256,7 +256,9 @@ pub fn for_ha(path: &str) -> String {
         "integrations/recorder",
         "integrations/logbook",
         "integrations/statistics",
-        "integrations/sensor#long-term",
+        // The frontend's only long-term statistics link (`…/sensor/#long-term-statistics`; the
+        // part after `#` never reaches the server).
+        "contributors/core/entities/sensor",
     ]) {
         "guide/history"
     } else if first(&["getting-started", "installation", "docs/installation"]) {

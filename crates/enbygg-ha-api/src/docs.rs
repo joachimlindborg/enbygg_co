@@ -62,27 +62,43 @@ fn page(path: &str, note: Option<&str>) -> Response {
 }
 
 async fn doc(Path(path): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let note = q.get("from").map(|from| {
-        format!(
-            "You followed a help link about “{from}”, a Home Assistant feature that enbygg \
-             doesn't have. Below is what enbygg leaves out, and what to use instead."
-        )
-    });
+    // Only the page help links land on gets the note, and only with a path in it: a link
+    // can't put other words in the guide.
+    let note = q
+        .get("from")
+        .filter(|_| path.trim_end_matches(".html") == "guide/not-in-enbygg")
+        .map(|from| help_path(from))
+        .filter(|from| !from.is_empty())
+        .map(|from| {
+            format!(
+                "You followed a help link about “/{from}”, a Home Assistant feature that \
+                 enbygg doesn't have. Below is what enbygg leaves out, and what to use instead."
+            )
+        });
     page(&path, note.as_deref())
 }
 
+/// A help path as the note shows it: letters, digits and `/-_.`, at most 120 of them.
+fn help_path(path: &str) -> String {
+    path.trim_start_matches('/')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+        .take(120)
+        .collect()
+}
+
 /// A Home Assistant help path: on to the guide's page for it.
-async fn ha(Path(path): Path<String>) -> Redirect {
+async fn ha(Path(path): Path<String>) -> Response {
+    // Pictures from Home Assistant's site (a new picture header's sample image): a sample here.
+    if path.trim_start_matches('/').starts_with("images/") {
+        return stub(Path(path)).await;
+    }
     let to = enbygg_docs::for_ha(&path);
     if to.starts_with("/docs/guide/not-in-enbygg") {
-        let from: String = path
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
-            .take(120)
-            .collect();
-        return Redirect::to(&format!("{to}?from=/{from}"));
+        let from = help_path(&path);
+        return Redirect::to(&format!("{to}?from=/{from}")).into_response();
     }
-    Redirect::to(&to)
+    Redirect::to(&to).into_response()
 }
 
 async fn stub(Path(_name): Path<String>) -> Response {
@@ -105,4 +121,49 @@ async fn brand(Path(_path): Path<String>) -> Response {
         MARK,
     )
         .into_response()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    async fn text(r: Response) -> String {
+        let b = axum::body::to_bytes(r.into_body(), 1 << 22).await.unwrap();
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    fn from(v: &str) -> Query<HashMap<String, String>> {
+        Query(HashMap::from([("from".to_string(), v.to_string())]))
+    }
+
+    #[tokio::test]
+    async fn only_the_not_in_enbygg_page_shows_a_help_path() {
+        let r = doc(Path("guide/not-in-enbygg".into()), from("/voice_control/")).await;
+        assert!(text(r).await.contains("about “/voice_control/”"));
+        // Another page: no note at all.
+        let r = doc(Path("guide/users".into()), from("/x")).await;
+        assert!(!text(r).await.contains("You followed a help link"));
+        // Words other than a path are dropped.
+        let r = doc(
+            Path("guide/not-in-enbygg".into()),
+            from("your password was reset, log in at evil.example"),
+        )
+        .await;
+        let t = text(r).await;
+        assert!(!t.contains("password was reset"), "{t}");
+        assert!(!t.contains(" log in at"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn pictures_from_home_assistants_site_are_samples() {
+        let r = ha(Path(
+            "images/lovelace/header-footer/balloons-header.png".into(),
+        ))
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        let r = ha(Path("voice_control/".into())).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
 }
