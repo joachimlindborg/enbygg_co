@@ -129,6 +129,10 @@ cargo run --release                # serves http://localhost:8123
 The first start writes `config/enbygg.toml` and creates the owner account `admin`, printing its
 password in the log (set `ENBYGG_ADMIN_PASSWORD` to choose it). Change it under **Profile**.
 
+Edit `enbygg.toml` while enbygg runs: plugins and Modbus devices take the change within a few
+seconds, and only what changed restarts. A mistake is refused with what's wrong, and the running
+config stays. The log names any setting that still applies only at the next start.
+
 ```text
 enbygg [--config DIR] [--frontend DIR] [--port N] [--safe-mode] [--verbose]
 enbygg plugins     # list the built-in plugins and their settings

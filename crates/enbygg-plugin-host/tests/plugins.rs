@@ -343,6 +343,59 @@ async fn a_call_that_waited_out_a_restart_is_turned_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_running_plugin_takes_a_new_config_and_stops_on_request() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |text: &str| {
+        let hass = hass.clone();
+        let data = json!({"text": text})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        async move {
+            hass.call_service("echo", "ask", data, Context::default(), true)
+                .await
+                .map_err(|e| e.to_string())
+                .map(|r| r.unwrap_or_default())
+        }
+    };
+    let running = start(
+        &hass,
+        spec("echo-a", native::<Echo>(), json!({"name": "first"})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "first");
+
+    // A new config restarts it with that config.
+    running.reconfigure(native::<Echo>(), json!({"name": "second"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "second");
+
+    // A config the plugin refuses stops it; the next good one starts it again.
+    running.reconfigure(native::<Echo>(), json!({"fail": true}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ask("hi").await.unwrap_err();
+    assert!(e.contains("no echo plugin is running"), "{e}");
+    running.reconfigure(native::<Echo>(), json!({"name": "third"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "third");
+
+    // After a crash it waits 5 s to restart, but a new config starts it at once.
+    let e = ask("crash").await.unwrap_err();
+    assert!(e.contains("restarted"), "{e}");
+    let t = tokio::time::Instant::now();
+    running.reconfigure(native::<Echo>(), json!({"name": "fourth"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "fourth");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+    // Stopped for good: its service goes, since no instance is left.
+    running.stop().await;
+    assert!(!hass.services().has("echo", "ask"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn plugin_services_reach_the_named_instance() {
     let hass = new_hass();
     let dir = tempfile::tempdir().unwrap();

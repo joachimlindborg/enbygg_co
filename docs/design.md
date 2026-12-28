@@ -807,10 +807,12 @@ Restarting Home Assistant to apply a YAML change is one of its worst habits: eve
 reconnects, automations lose their timers, and a typo can leave the house without a server. In
 enbygg, changing a setting changes only what it is about.
 
-**Today**, only automations reload live (`.rules` and `.st` files, through the rules runner).
-Everything in `enbygg.toml` is read once at start: adding `parity = "even"` to one Modbus device
-meant restarting the whole server. That is a bug against this section, and fixing it comes before
-new integrations.
+**Today** (`crates/enbygg/src/live.rs`), `enbygg.toml` is watched, and these change live:
+automations (`.rules` and `.st` files), every `[[plugin]]` instance (started, restarted with its
+new section, or stopped; a rebuilt `.wasm` file counts as a change), the `[[plc_nodes.modbus]]`
+devices (only the changed ones move), and turning `[plc_nodes]` on. The other sections (`[core]`,
+`[http]`, `[mqtt]`, `[history]`, `[rules]`, `[demo]`, and `[plc_nodes]`' broker) still apply at
+the next start, and the log says so when one changes. They are the gaps left in this section.
 
 **How it works:**
 
@@ -835,8 +837,9 @@ new integrations.
      opens the new listener before closing the old one.
    - **Core (`[core]`: name, location, units, time zone):** updated in place, with
      `core_config_updated` fired as HA does.
-4. **Triggers:** saving the file, `enbygg reload` from a shell, and `homeassistant.reload_all` /
-   `reload_config_entry` services, so the frontend's Reload buttons work.
+4. **Triggers:** saving the file (looked at every 2 s), and `homeassistant.reload_all` (the
+   frontend's Developer tools → YAML → "All YAML configuration"), which answers with what changed
+   or what is wrong.
 5. **Settings pages write the same file.** Changing a setting in the UI rewrites `enbygg.toml`,
    keeping comments and order, and goes through the same path. The file stays the one source.
 

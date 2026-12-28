@@ -57,6 +57,20 @@ pub struct ModbusDevice {
     pub model: Option<String>,
 }
 
+impl ModbusDevice {
+    /// What the node needs to talk to it, apart from its registers.
+    fn bus_settings(&self) -> (u8, u64, u32, &str, u8, bool) {
+        (
+            self.unit,
+            self.poll_ms,
+            self.baud,
+            self.parity.as_str(),
+            self.stop_bits,
+            self.read_only,
+        )
+    }
+}
+
 /// Read the `[[plc_nodes.modbus]]` list.
 pub fn devices(list: &[Json]) -> Result<Vec<ModbusDevice>, String> {
     let mut out: Vec<ModbusDevice> = Vec::new();
@@ -234,7 +248,6 @@ enum Ent {
 /// A device and its entities.
 pub(crate) struct BusDevice {
     pub cfg: ModbusDevice,
-    dev: usize,
     device: DeviceInfo,
     shared: Weak<Mutex<Inner>>,
     entities: BTreeMap<String, Ent>,
@@ -251,8 +264,64 @@ pub(crate) fn add_entities(
     shared: &Weak<Mutex<Inner>>,
     list: Vec<ModbusDevice>,
 ) -> Vec<BusDevice> {
+    list.into_iter()
+        .map(|cfg| BusDevice::new(hass, shared, cfg))
+        .collect()
+}
+
+/// A new `[[plc_nodes.modbus]]` list, while running. A device whose entities would be the same
+/// (same name, room, maker, model and registers) is kept as it is, with only its bus settings
+/// changed: the node gets a new `bus` message and nothing else moves. A device whose entities
+/// change is made again (entities keep their ids; those of registers it no longer has are
+/// removed), and a device no longer listed loses its entities.
+pub(crate) fn reconfigure(
+    hass: &Hass,
+    shared: &Weak<Mutex<Inner>>,
+    old: Vec<BusDevice>,
+    list: Vec<ModbusDevice>,
+) -> Vec<BusDevice> {
+    let mut old: Vec<Option<BusDevice>> = old.into_iter().map(Some).collect();
     let mut out = Vec::new();
-    for (dev, cfg) in list.into_iter().enumerate() {
+    for cfg in list {
+        let found = old
+            .iter_mut()
+            .find(|d| d.as_ref().is_some_and(|d| d.same_device(&cfg)))
+            .and_then(Option::take);
+        match found {
+            Some(mut d) if d.same_entities(&cfg) => {
+                if d.cfg.bus_settings() != cfg.bus_settings() {
+                    tracing::info!("plc nodes: {}: new bus settings", cfg.name);
+                }
+                d.cfg = cfg;
+                out.push(d);
+            }
+            Some(d) => {
+                tracing::info!("plc nodes: {}: its registers changed", cfg.name);
+                let new = BusDevice::new(hass, shared, cfg);
+                for key in d.entities.keys() {
+                    if !new.entities.contains_key(key) {
+                        d.remove_entity(hass, key);
+                    }
+                }
+                out.push(new);
+            }
+            None => {
+                tracing::info!("plc nodes: {}: added", cfg.name);
+                out.push(BusDevice::new(hass, shared, cfg));
+            }
+        }
+    }
+    for d in old.into_iter().flatten() {
+        tracing::info!("plc nodes: {}: removed", d.cfg.name);
+        for key in d.entities.keys() {
+            d.remove_entity(hass, key);
+        }
+    }
+    out
+}
+
+impl BusDevice {
+    fn new(hass: &Hass, shared: &Weak<Mutex<Inner>>, cfg: ModbusDevice) -> Self {
         let mut device = DeviceInfo::new(
             crate::PLATFORM,
             &format!("{}:{}", cfg.node.to_lowercase(), cfg.key),
@@ -269,7 +338,6 @@ pub(crate) fn add_entities(
         }
         let mut d = BusDevice {
             cfg,
-            dev,
             device,
             shared: shared.clone(),
             entities: BTreeMap::new(),
@@ -296,12 +364,49 @@ pub(crate) fn add_entities(
             d.entities.len(),
             d.cfg.poll_ms / 1_000
         );
-        out.push(d);
+        d
     }
-    out
-}
 
-impl BusDevice {
+    /// The same device in a new config: same node, same key.
+    fn same_device(&self, cfg: &ModbusDevice) -> bool {
+        self.cfg.node.eq_ignore_ascii_case(&cfg.node) && self.cfg.key == cfg.key
+    }
+
+    /// Whether a new config of this device would make the same entities.
+    fn same_entities(&self, cfg: &ModbusDevice) -> bool {
+        let regs = |c: &ModbusDevice| serde_json::to_value(&c.registers).ok();
+        self.cfg.name == cfg.name
+            && self.cfg.room == cfg.room
+            && self.cfg.manufacturer == cfg.manufacturer
+            && self.cfg.model == cfg.model
+            && regs(&self.cfg) == regs(cfg)
+    }
+
+    /// Drop one entity for good: its state and its registry entry.
+    fn remove_entity(&self, hass: &Hass, key: &str) {
+        let Some(e) = self.entities.get(key) else {
+            return;
+        };
+        let (h, id) = match e {
+            Ent::Sensor(h) => (h.entity(), None),
+            Ent::Binary(h) => (h.entity(), None),
+            Ent::Select(h) => (h.entity(), Some(true)),
+            Ent::Switch(h) => (h.entity(), Some(false)),
+        };
+        let entity_id = h.entity_id().to_string();
+        match id {
+            Some(true) => {
+                select::remove(hass, &entity_id);
+            }
+            Some(false) => {
+                switch::remove(hass, &entity_id);
+            }
+            None => {}
+        }
+        h.remove();
+        tracing::info!("plc nodes: removed {entity_id}");
+    }
+
     fn unique_id(&self, def: &RegisterDef) -> String {
         format!(
             "{}:{}:{}",
@@ -313,7 +418,7 @@ impl BusDevice {
 
     /// Make the entity of one register, unavailable until a value comes; its entity id.
     fn add(&mut self, hass: &Hass, def: &RegisterDef) -> Option<String> {
-        let (dev, cfg) = (self.dev, &self.cfg);
+        let cfg = &self.cfg;
         let mut info = EntityInfo::new(crate::PLATFORM, &self.unique_id(def))
             .name(&format!("{} {}", cfg.name, lower_first(&def.name)))
             .device(self.device.clone());
@@ -325,7 +430,8 @@ impl BusDevice {
         }
         let target = || {
             Arc::new(Target {
-                dev,
+                node: cfg.node.clone(),
+                device: cfg.key.clone(),
                 key: def.key.clone(),
                 shared: self.shared.clone(),
             })
@@ -535,7 +641,9 @@ pub(crate) fn apply_values(
 
 /// A select or switch of a bus device: its commands become `bus_write`s to the node.
 struct Target {
-    dev: usize,
+    /// The device, by node and key: its place in the list changes when the config does.
+    node: String,
+    device: String,
     key: String,
     shared: Weak<Mutex<Inner>>,
 }
@@ -549,7 +657,8 @@ impl Target {
         let mut g = shared.lock();
         let d = g
             .buses
-            .get(self.dev)
+            .iter()
+            .find(|d| d.cfg.node.eq_ignore_ascii_case(&self.node) && d.cfg.key == self.device)
             .ok_or_else(|| ServiceError::Failed("no such device".into()))?;
         let name = d.cfg.name.clone();
         if d.cfg.read_only {
@@ -594,5 +703,70 @@ impl Switch for Target {
 
     async fn turn_off(&self) -> Result<(), ServiceError> {
         self.write("turn_off", Map::new())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use enbygg_core::CoreConfig;
+
+    fn list(items: &[Json]) -> Vec<ModbusDevice> {
+        devices(items).unwrap()
+    }
+
+    fn ours(hass: &Hass) -> usize {
+        hass.entities()
+            .filter(|e| e.platform == crate::PLATFORM)
+            .len()
+    }
+
+    #[test]
+    fn a_new_device_list_touches_only_the_devices_that_changed() {
+        let hass = Hass::new(CoreConfig::default());
+        enbygg_core::domains::setup(&hass);
+        let shared = Weak::new();
+        let vent =
+            json!({"node": "StamPLC", "name": "Ventilation", "profile": "systemair-residential"});
+        let meter = json!({"node": "Garage", "name": "Meter", "unit": 2,
+            "register": [{"key": "power", "name": "Power", "register": 10, "unit": "W"}]});
+        let mut buses = add_entities(&hass, &shared, list(&[vent.clone(), meter.clone()]));
+        let total = ours(&hass);
+        let vent_entities = buses[0].entities.len();
+        assert_eq!(total, vent_entities + 1);
+        // Mark both, to see which ones are kept rather than made again.
+        for d in &mut buses {
+            d.model_said = true;
+        }
+
+        // Only the ventilation's parity changes: both kept, the node gets a new message.
+        let before = bus_message(&buses.iter().collect::<Vec<_>>());
+        let mut even = vent.clone();
+        even["parity"] = json!("even");
+        let buses = reconfigure(&hass, &shared, buses, list(&[meter.clone(), even.clone()]));
+        assert!(buses.iter().all(|d| d.model_said));
+        assert_eq!(buses[1].cfg.parity, "even");
+        let after = bus_message(&buses.iter().collect::<Vec<_>>());
+        assert_ne!(before["hash"], after["hash"]);
+        assert_eq!(ours(&hass), total);
+        // Writes find their device by name, not by its place in the list.
+        assert!(buses.iter().any(|d| d.cfg.key == "ventilation"));
+
+        // The meter's registers change: it is made again, and its old entity goes.
+        let mut meter2 = meter.clone();
+        meter2["register"] = json!([{"key": "energy", "name": "Energy", "register": 20}]);
+        let buses = reconfigure(&hass, &shared, buses, list(&[meter2, even.clone()]));
+        assert!(!buses[0].model_said);
+        assert!(buses[1].model_said);
+        assert_eq!(ours(&hass), total);
+        assert!(hass.states().get("sensor.meter_power").is_none());
+        assert!(hass.states().get("sensor.meter_energy").is_some());
+
+        // The meter leaves the config: its entities go, the ventilation's stay.
+        let buses = reconfigure(&hass, &shared, buses, list(&[even]));
+        assert_eq!(buses.len(), 1);
+        assert_eq!(ours(&hass), vent_entities);
+        assert!(hass.states().get("sensor.meter_energy").is_none());
     }
 }

@@ -61,6 +61,18 @@ pub(crate) enum Msg {
     },
 }
 
+/// Changes to a running instance, on a channel of their own so they also reach an instance
+/// waiting to restart after a crash.
+pub(crate) enum Control {
+    /// Restart now with this config (and plugin: a rebuilt `.wasm` file).
+    Reconfigure {
+        factory: Arc<dyn Factory>,
+        config: Json,
+    },
+    /// Stop for good: the instance left the config.
+    Stop,
+}
+
 enum Ent {
     Light(LightHandle),
     Switch(SwitchHandle),
@@ -97,6 +109,11 @@ enum Outcome {
     Running,
     Crashed(String),
     Failed,
+    Reconfigure {
+        factory: Arc<dyn Factory>,
+        config: Json,
+    },
+    Stopped,
 }
 
 pub(crate) struct Runner {
@@ -117,6 +134,8 @@ pub(crate) struct Runner {
     calls: HashMap<u32, oneshot::Sender<Result<Json, String>>>,
     next_call: u32,
     warned: HashSet<String>,
+    /// Whether anyone still holds the handle that changes or stops it.
+    ctl_open: bool,
 }
 
 impl Runner {
@@ -148,37 +167,53 @@ impl Runner {
                 calls: HashMap::new(),
                 next_call: 0,
                 warned: HashSet::new(),
+                ctl_open: true,
             },
             rx,
         )
     }
 
-    pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
+    pub(crate) async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Msg>,
+        mut ctl: mpsc::UnboundedReceiver<Control>,
+    ) {
         self.hass.mark_loaded(&self.manifest.id);
-        crate::services::offer(
-            &self.hass,
-            &self.manifest,
-            &self.instance,
-            &self.config,
-            self.tx.clone(),
-        );
+        self.offer();
         let mut backoff = RESTART_MIN;
         loop {
             self.reset_io();
             self.generation += 1;
             let started = Instant::now();
             let outcome = match self.factory.create() {
-                Ok(mut inst) => self.serve(inst.as_mut(), &mut rx).await,
+                Ok(mut inst) => self.serve(inst.as_mut(), &mut rx, &mut ctl).await,
                 Err(e) => Outcome::Crashed(format!("could not start: {e}")),
             };
             self.reset_io();
             for e in self.entities.values() {
                 e.entity().set_unavailable();
             }
-            match outcome {
-                Outcome::Running => return,
-                // Done for good: dropping the queue makes commands fail with "not running".
-                Outcome::Failed => return,
+            // What to start next: a new config, or nothing (stop for good).
+            let next = match outcome {
+                Outcome::Running | Outcome::Stopped => None,
+                // Done for good unless the config changes: dropping the queue makes commands fail
+                // with "not running", and the services say it stopped.
+                Outcome::Failed => {
+                    drop(std::mem::replace(&mut rx, mpsc::channel(1).1));
+                    let next = match ctl.recv().await {
+                        Some(Control::Reconfigure { factory, config }) => Some((factory, config)),
+                        Some(Control::Stop) => None,
+                        // Nobody can start it again: its services keep saying why it stopped.
+                        None => return,
+                    };
+                    if next.is_some() {
+                        let (tx, new_rx) = mpsc::channel(QUEUE);
+                        self.tx = tx;
+                        rx = new_rx;
+                    }
+                    next
+                }
+                Outcome::Reconfigure { factory, config } => Some((factory, config)),
                 Outcome::Crashed(why) => {
                     if started.elapsed() > STABLE {
                         backoff = RESTART_MIN;
@@ -188,14 +223,61 @@ impl Runner {
                         self.instance,
                         backoff.as_secs()
                     );
-                    tokio::time::sleep(backoff).await;
+                    let sleep = tokio::time::sleep(backoff);
                     backoff = (backoff * 2).min(RESTART_MAX);
+                    tokio::pin!(sleep);
+                    let control = loop {
+                        tokio::select! {
+                            _ = &mut sleep => break None,
+                            c = ctl.recv(), if self.ctl_open => match c {
+                                Some(c) => break Some(c),
+                                // Nobody can change it any more: keep waiting.
+                                None => self.ctl_open = false,
+                            },
+                        }
+                    };
+                    match control {
+                        None => continue,
+                        Some(Control::Reconfigure { factory, config }) => Some((factory, config)),
+                        Some(Control::Stop) => None,
+                    }
+                }
+            };
+            match next {
+                Some((factory, config)) => {
+                    tracing::info!("{}: new config: restarting the plugin", self.instance);
+                    self.manifest = factory.manifest().clone();
+                    self.allowed = allowed(&self.manifest, &config);
+                    self.factory = factory;
+                    self.config = config;
+                    self.offer();
+                    backoff = RESTART_MIN;
+                }
+                None => {
+                    tracing::info!("{}: stopped", self.instance);
+                    crate::services::withdraw(&self.hass, &self.manifest, &self.instance);
+                    return;
                 }
             }
         }
     }
 
-    async fn serve(&mut self, inst: &mut dyn Instance, rx: &mut mpsc::Receiver<Msg>) -> Outcome {
+    fn offer(&self) {
+        crate::services::offer(
+            &self.hass,
+            &self.manifest,
+            &self.instance,
+            &self.config,
+            self.tx.clone(),
+        );
+    }
+
+    async fn serve(
+        &mut self,
+        inst: &mut dyn Instance,
+        rx: &mut mpsc::Receiver<Msg>,
+        ctl: &mut mpsc::UnboundedReceiver<Control>,
+    ) -> Outcome {
         let start = Event::Start {
             config: self.config.clone(),
             stored: self.load(),
@@ -204,7 +286,26 @@ impl Runner {
             Outcome::Running => {}
             other => return other,
         }
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                // Config changes come first, so a busy plugin can't hold one back.
+                biased;
+                c = ctl.recv(), if self.ctl_open => match c {
+                    Some(Control::Reconfigure { factory, config }) => {
+                        return Outcome::Reconfigure { factory, config };
+                    }
+                    Some(Control::Stop) => return Outcome::Stopped,
+                    // The handle was dropped: nobody can change it any more, so it just runs.
+                    None => {
+                        self.ctl_open = false;
+                        continue;
+                    }
+                },
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => return Outcome::Running,
+                },
+            };
             let event = match msg {
                 Msg::Event { generation, event } if generation == self.generation => event,
                 Msg::Event { .. } => continue,
@@ -249,7 +350,6 @@ impl Runner {
                 other => return other,
             }
         }
-        Outcome::Running
     }
 
     fn deliver(&mut self, inst: &mut dyn Instance, event: Event) -> Outcome {

@@ -16,10 +16,12 @@ use enbygg_ha_api::frontend::Frontend;
 use enbygg_ha_api::{AppState, FRONTEND_VERSION, HA_VERSION};
 use serde::{Deserialize, Serialize};
 
+mod live;
+
 const CONFIG_FILE: &str = "enbygg.toml";
 const DEFAULT_FRONTEND: &str = ".cache/frontend/hass_frontend";
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Config {
     core: CoreConfig,
@@ -42,7 +44,7 @@ struct Config {
 
 /// `[mqtt]`: enbygg's own MQTT broker. With it on, Zigbee2MQTT can use enbygg as its broker, and
 /// its devices appear on their own.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct MqttSection {
     broker: bool,
@@ -66,7 +68,7 @@ impl Default for MqttSection {
 }
 
 /// `[plc_nodes]`: the MQTT broker enbygg's PLC nodes use. Without `host`, enbygg's own broker.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct PlcNodesSection {
     enabled: bool,
@@ -86,7 +88,7 @@ struct PlcNodesSection {
     firmware_port: Option<u16>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 struct HubSection {
     host: String,
 }
@@ -121,7 +123,7 @@ fn builtin_plugins() -> Vec<Arc<dyn enbygg_plugin_host::Factory>> {
 fn plugin_instances(
     config: &Config,
     config_dir: &Path,
-) -> (Vec<enbygg_plugin_host::InstanceSpec>, Vec<String>) {
+) -> (Vec<(enbygg_plugin_host::InstanceSpec, String)>, Vec<String>) {
     let builtins = builtin_plugins();
     let mut sections: Vec<toml::Table> = config.plugin.clone();
     for hub in &config.dirigera {
@@ -136,9 +138,9 @@ fn plugin_instances(
     for (i, t) in sections.into_iter().enumerate() {
         let n = i + 1;
         let text = |k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_string);
-        let (factory, base) = match (text("use"), text("wasm")) {
+        let (factory, base, source) = match (text("use"), text("wasm")) {
             (Some(name), None) => match builtins.iter().find(|f| f.manifest().id == name) {
-                Some(f) => (f.clone(), name),
+                Some(f) => (f.clone(), name.clone(), format!("use {name}")),
                 None => {
                     let known: Vec<String> =
                         builtins.iter().map(|f| f.manifest().id.clone()).collect();
@@ -150,9 +152,9 @@ fn plugin_instances(
                 }
             },
             (None, Some(file)) => match load_wasm(&config_dir.join(&file)) {
-                Ok(f) => {
+                Ok((f, hash)) => {
                     let id = f.manifest().id.clone();
-                    (f, id)
+                    (f, id, format!("wasm {file} {hash:016x}"))
                 }
                 Err(e) => {
                     errors.push(format!("plugin #{n} ({file}): {e}"));
@@ -184,23 +186,35 @@ fn plugin_instances(
             continue;
         }
         let config = serde_json::to_value(&t).unwrap_or_default();
-        specs.push(enbygg_plugin_host::InstanceSpec {
-            id,
-            factory,
-            config,
-        });
+        // What makes the instance what it is: a change restarts it.
+        let fingerprint = format!("{source} {} {config}", factory.manifest().version);
+        specs.push((
+            enbygg_plugin_host::InstanceSpec {
+                id,
+                factory,
+                config,
+            },
+            fingerprint,
+        ));
     }
     (specs, errors)
 }
 
+/// A `.wasm` plugin, and a hash of the file so a rebuilt one is noticed.
 #[cfg(feature = "wasm")]
-fn load_wasm(path: &Path) -> Result<Arc<dyn enbygg_plugin_host::Factory>, String> {
+fn load_wasm(path: &Path) -> Result<(Arc<dyn enbygg_plugin_host::Factory>, u64), String> {
+    use std::hash::{Hash, Hasher};
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Arc::new(enbygg_plugin_host::Wasm::load(&bytes)?))
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Ok((
+        Arc::new(enbygg_plugin_host::Wasm::load(&bytes)?),
+        h.finish(),
+    ))
 }
 
 #[cfg(not(feature = "wasm"))]
-fn load_wasm(_path: &Path) -> Result<Arc<dyn enbygg_plugin_host::Factory>, String> {
+fn load_wasm(_path: &Path) -> Result<(Arc<dyn enbygg_plugin_host::Factory>, u64), String> {
     Err("this build of enbygg cannot run WebAssembly plugins (feature `wasm`)".into())
 }
 
@@ -226,7 +240,7 @@ fn print_plugins() {
     );
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct RulesSection {
     enabled: bool,
@@ -307,7 +321,7 @@ fn start_rules(hass: &Hass, config_dir: &Path, section: &RulesSection, demo: boo
     );
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct HttpConfig {
     bind: IpAddr,
@@ -323,7 +337,7 @@ impl Default for HttpConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct DemoConfig {
     enabled: bool,
@@ -413,10 +427,18 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>, Stri
 }
 
 /// Read `enbygg.toml`, writing the defaults on first start so there is something to edit.
+#[cfg(test)]
 fn load_config(dir: &Path) -> Result<Config, String> {
+    load_config_text(dir).map(|(c, _)| c)
+}
+
+/// [`load_config`], and the text it read, so a change made while starting isn't missed.
+fn load_config_text(dir: &Path) -> Result<(Config, Option<String>), String> {
     let path = dir.join(CONFIG_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => toml::from_str(&text)
+            .map(|c| (c, Some(text)))
+            .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let config = Config::default();
             let text = toml::to_string_pretty(&config).map_err(|e| e.to_string())?;
@@ -424,7 +446,7 @@ fn load_config(dir: &Path) -> Result<Config, String> {
             std::fs::write(&path, format!("{header}{text}"))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             tracing::info!("wrote default configuration to {}", path.display());
-            Ok(config)
+            Ok((config, None))
         }
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -434,7 +456,7 @@ async fn run(args: Args) -> Result<(), String> {
     std::fs::create_dir_all(&args.config_dir)
         .map_err(|e| format!("{}: {e}", args.config_dir.display()))?;
     let config_dir = std::fs::canonicalize(&args.config_dir).unwrap_or(args.config_dir.clone());
-    let config = load_config(&config_dir)?;
+    let (config, config_text) = load_config_text(&config_dir)?;
 
     let hass = Hass::new(config.core.clone());
     // Before any integration: entities keep their ids, names and areas from last time.
@@ -456,31 +478,23 @@ async fn run(args: Args) -> Result<(), String> {
         None
     };
 
+    #[cfg(feature = "broker")]
+    let broker_client = broker.as_ref().map(|(_, c)| c.clone());
+    #[cfg(not(feature = "broker"))]
+    let broker_client: Option<serde_json::Value> = None;
+    let mut live = live::Live::new(
+        &hass,
+        &config_dir,
+        config.clone(),
+        config_text,
+        broker_client,
+    );
     if !args.safe_mode {
         let (specs, errors) = plugin_instances(&config, &config_dir);
         for e in errors {
             tracing::error!("enbygg.toml: {e}");
         }
-        #[cfg(all(feature = "broker", feature = "zigbee2mqtt"))]
-        let specs = {
-            let mut specs = specs;
-            if let Some((_, client)) = &broker
-                && !specs
-                    .iter()
-                    .any(|s| s.factory.manifest().id == "zigbee2mqtt")
-            {
-                // Zigbee2MQTT on enbygg's own broker needs no [[plugin]] section.
-                specs.push(enbygg_plugin_host::InstanceSpec {
-                    id: "zigbee2mqtt".into(),
-                    factory: enbygg_plugin_host::native::<enbygg_plugin_zigbee2mqtt::Zigbee2Mqtt>(),
-                    config: client.clone(),
-                });
-            }
-            specs
-        };
-        for spec in specs {
-            enbygg_plugin_host::start(&hass, spec, &config_dir.join(".storage"));
-        }
+        live.start_plugins(specs);
     }
 
     if config.core.latitude == 0.0 && config.core.longitude == 0.0 {
@@ -490,7 +504,12 @@ async fn run(args: Args) -> Result<(), String> {
 
     #[cfg(feature = "plc-nodes")]
     if config.plc_nodes.enabled && !args.safe_mode {
-        start_plc_nodes(&hass, &config, &config_dir)?;
+        live.plc = Some(start_plc_nodes(&hass, &config, &config_dir)?);
+    }
+    if args.safe_mode {
+        tracing::warn!("safe mode: changes to enbygg.toml apply at the next start");
+    } else {
+        live.watch(config_dir.join(CONFIG_FILE));
     }
 
     if config.rules.enabled && !args.safe_mode {
@@ -602,7 +621,7 @@ fn start_plc_nodes(
     hass: &enbygg_core::Hass,
     config: &Config,
     config_dir: &Path,
-) -> Result<(), String> {
+) -> Result<enbygg_plc_nodes::PlcNodes, String> {
     let s = &config.plc_nodes;
     let own = config.mqtt.broker && s.host.is_none();
     if s.host.is_none() && !config.mqtt.broker {
@@ -731,9 +750,9 @@ mod tests {
         .unwrap();
         let c = load_config(dir.path()).unwrap();
         let (specs, errors) = plugin_instances(&c, dir.path());
-        let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        let ids: Vec<&str> = specs.iter().map(|s| s.0.id.as_str()).collect();
         assert_eq!(ids, ["p1-10.0.0.9", "dirigera-192.168.1.40"]);
-        assert_eq!(specs[0].config["port"], 2001);
+        assert_eq!(specs[0].0.config["port"], 2001);
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors[0].contains("no built-in plugin \"nope\""));
         assert!(errors[1].contains("missing.wasm"));
