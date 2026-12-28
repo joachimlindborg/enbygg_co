@@ -186,6 +186,12 @@ What to notice:
   sensors a `device_class`, a `unit` and a `state_class`; energy meters use
   `StateClass::TotalIncreasing` and `kWh`, so they work in the Energy dashboard.
 - **Group entities by device** with `DeviceDesc`. The device's suggested room becomes an area.
+- **A new config restarts the plugin** with its entities kept. Adding an entity again with a
+  changed name, icon, device or kind updates it under the same id. Once a plugin knows it has
+  added every entity it will have, it calls `ctx.entities_done()`: entities the earlier config
+  had and this one doesn't are then removed. A plugin that finds entities over time (a hub's
+  devices) doesn't call it. `ctx.remove_entity(key)` also removes an entry an earlier version of
+  the plugin left in the registry.
 - **Lost contact is normal.** Mark entities unavailable once, log one warning, keep retrying,
   and log when contact is back. Don't log every failed attempt.
 - **Bad configuration is `ctx.fail`** with a message that says what to change. The host stops the

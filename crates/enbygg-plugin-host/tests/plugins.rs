@@ -1035,3 +1035,149 @@ async fn zigbee2mqtt_wasm_reads_the_device_list() {
     assert_eq!(wasm.manifest().id, "zigbee2mqtt");
     zigbee2mqtt_scenario(Arc::new(wasm)).await;
 }
+
+// Removing entities ----------------------------------------------------------------------------
+
+/// Removes `old` at start, an entity it never added in this run.
+#[derive(Default)]
+struct Tidy;
+
+impl Plugin for Tidy {
+    fn manifest() -> Manifest {
+        Manifest::new("tidy", "Tidy", "1").domains(&["sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Start { .. } = event {
+            ctx.remove_entity("old");
+            ctx.add_entity(entity::sensor("new", "Thing"));
+            ctx.set_number("new", Some(1.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_can_remove_an_entry_an_earlier_run_left() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    // An earlier version made `old` with the name the new entity wants.
+    let old = enbygg_core::registry::NewEntry {
+        platform: "tidy".into(),
+        unique_id: "tidy-a:old".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", old, "thing", |_| false)
+        .unwrap();
+    start(
+        &hass,
+        spec("tidy-a", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id == "tidy-a:old")
+            .is_empty()
+    );
+}
+
+/// A switch named after its config, a sensor when `extra` is set; refuses `fail`.
+#[derive(Default)]
+struct Lamp;
+
+impl Plugin for Lamp {
+    fn manifest() -> Manifest {
+        Manifest::new("lamp", "Lamp", "1").domains(&["switch", "sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        match event {
+            Event::Start { config, .. } => {
+                if config["fail"] == true {
+                    ctx.fail("bad config");
+                    return;
+                }
+                let name = config["name"].as_str().unwrap_or("Lamp");
+                ctx.add_entity(entity::switch("a", name));
+                ctx.set_on("a", Some(false));
+                if config["extra"] == true {
+                    ctx.add_entity(entity::sensor("b", "Lamp extra"));
+                    ctx.set_number("b", Some(1.0));
+                }
+                ctx.entities_done();
+            }
+            Event::Command { entity, .. } => ctx.set_on(&entity, Some(true)),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_config_renames_drops_and_reconnects_entities() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        &hass,
+        spec(
+            "lamp-a",
+            native::<Lamp>(),
+            json!({"name": "Lamp", "extra": true}),
+        ),
+        dir.path(),
+    );
+    until(&hass, "sensor.lamp_extra", "1").await;
+    until(&hass, "switch.lamp", "off").await;
+
+    // A new name shows under the same id; the sensor the new config doesn't have goes.
+    running.reconfigure(native::<Lamp>(), json!({"name": "Hall lamp"}));
+    for _ in 0..500 {
+        if hass.states().get("sensor.lamp_extra").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hass.states().get("sensor.lamp_extra").is_none());
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id == "lamp-a:b")
+            .is_empty()
+    );
+    let s = hass.states().get("switch.lamp").unwrap();
+    assert_eq!(s.attributes.get("friendly_name"), Some(&json!("Hall lamp")));
+
+    // Refused, then started again: the switch still takes commands.
+    running.reconfigure(native::<Lamp>(), json!({"fail": true}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    running.reconfigure(native::<Lamp>(), json!({"name": "Hall lamp"}));
+    until(&hass, "switch.lamp", "off").await;
+    let data = json!({"entity_id": "switch.lamp"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    hass.call_service("switch", "turn_on", data, Context::default(), false)
+        .await
+        .unwrap();
+    until(&hass, "switch.lamp", "on").await;
+}
+
+#[tokio::test]
+async fn an_instance_given_another_plugin_drops_the_old_ones_services() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(&hass, spec("x", native::<Echo>(), json!({})), dir.path());
+    for _ in 0..500 {
+        if hass.services().has("echo", "ask") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hass.services().has("echo", "ask"));
+    running.reconfigure(native::<Lamp>(), json!({}));
+    until(&hass, "switch.lamp", "off").await;
+    assert!(!hass.services().has("echo", "ask"));
+}

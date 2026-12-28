@@ -139,6 +139,12 @@ pub struct Modbus {
     model: Option<String>,
     version: Vec<u16>,
     added: bool,
+    /// The model register has given its answer (named or not), so it isn't read again.
+    model_done: bool,
+    /// The registers only some models have are in use: the model is known.
+    models_applied: bool,
+    /// A failed read of the model register was logged (once, it is retried each cycle).
+    model_warned: bool,
     connected: bool,
     stopped: bool,
     buf: Vec<u8>,
@@ -290,7 +296,7 @@ impl Plugin for Modbus {
                     self.host, self.port, self.unit
                 ));
                 if self.added {
-                    self.queue_cycle();
+                    self.start_cycle();
                 } else if self.identify().is_some() {
                     self.queue.push_back(Job::Identify);
                 } else {
@@ -313,7 +319,7 @@ impl Plugin for Modbus {
             Event::Timer { id: T_POLL } => {
                 self.poll_armed = false;
                 if self.connected {
-                    self.queue_cycle();
+                    self.start_cycle();
                     self.pump(ctx);
                 }
             }
@@ -401,6 +407,18 @@ impl Modbus {
 
     fn address(&self, register: u16) -> Option<u16> {
         u16::try_from(i64::from(register) + i64::from(self.offset)).ok()
+    }
+
+    /// A poll cycle; while the model register hasn't answered, it is read first.
+    fn start_cycle(&mut self) {
+        if self.added
+            && !self.model_done
+            && self.identify().is_some()
+            && !self.queue.contains(&Job::Identify)
+        {
+            self.queue.push_back(Job::Identify);
+        }
+        self.queue_cycle();
     }
 
     fn queue_cycle(&mut self) {
@@ -546,6 +564,8 @@ impl Modbus {
                 let mut versions = false;
                 match (result, id) {
                     (Ok(Response::Registers(w)), Some(id)) => {
+                        // An answer, named or not, is final: only a failed read is tried again.
+                        self.model_done = true;
                         let v = w.get(0).unwrap_or(0);
                         match id.values.get(&v.to_string()) {
                             Some(model) => {
@@ -554,25 +574,33 @@ impl Modbus {
                             }
                             None if !id.values.is_empty() => ctx.warn(format!(
                                 "the model register says {v}, which the profile doesn't know: \
-                                 is this the right profile, and the right `offset`?"
+                                 is this the right profile, and the right `offset`? Registers \
+                                 only some models have stay out"
                             )),
                             None => {}
                         }
-                        for i in 0..id.version.len() {
-                            self.queue.push_back(Job::Version(i));
-                            versions = true;
+                        if self.version.is_empty() {
+                            for i in 0..id.version.len() {
+                                self.queue.push_back(Job::Version(i));
+                                versions = true;
+                            }
                         }
                     }
                     (Err(e), _) if unit_silent(&e) => self.unit_silent(&e, ctx),
-                    (Err(e), _) => ctx.warn(format!(
-                        "could not read the model register: {}",
-                        explain(&e)
-                    )),
-                    _ => {}
+                    (Err(e), _) => {
+                        if !self.model_warned {
+                            self.model_warned = true;
+                            ctx.warn(format!(
+                                "could not read the model register: {}; it is tried again each \
+                                 cycle, and registers only some models have wait for it",
+                                explain(&e)
+                            ));
+                        }
+                    }
+                    _ => self.model_done = true,
                 }
                 if !versions {
-                    self.add_entities(ctx);
-                    self.queue_cycle();
+                    self.identified(ctx);
                 }
             }
             Job::Version(i) => {
@@ -581,8 +609,7 @@ impl Modbus {
                 }
                 let last = self.identify().map_or(0, |id| id.version.len());
                 if i + 1 >= last {
-                    self.add_entities(ctx);
-                    self.queue_cycle();
+                    self.identified(ctx);
                 }
             }
             Job::Block(i) => match result {
@@ -690,19 +717,19 @@ impl Modbus {
         }
     }
 
-    fn add_entities(&mut self, ctx: &mut Ctx) {
-        if self.added {
-            return;
+    /// The model register answered (or failed): add the entities the first time, and the
+    /// registers only this model has once the model is known.
+    fn identified(&mut self, ctx: &mut Ctx) {
+        if !self.added {
+            self.add_entities(ctx);
+            self.queue_cycle();
+        } else if self.model.is_some() && !self.models_applied {
+            self.apply_model(ctx);
         }
-        self.added = true;
-        // Now that the model is known, add the registers only it has.
-        if let Some(r) = self
-            .resolved
-            .as_ref()
-            .map(|r| r.for_model(self.model.as_deref()))
-        {
-            self.use_registers(&r);
-        }
+    }
+
+    /// The device's name, and its description for its entities.
+    fn device(&self) -> (String, DeviceDesc) {
         let p = self.profile.as_ref();
         let name = self
             .device_name
@@ -733,12 +760,61 @@ impl Modbus {
         if let Some(r) = &self.room {
             device = device.room(r);
         }
+        (name, device)
+    }
+
+    fn add_register(&self, def: &RegisterDef, name: &str, device: &DeviceDesc, ctx: &mut Ctx) {
+        // "Ventilation" + "Fan level" → "Ventilation fan level": ids and rules stay clear
+        // with several devices.
+        let mut def = def.clone();
+        def.name = format!("{name} {}", lower_first(&def.name));
+        ctx.add_entity(entity_for(&def, device));
+    }
+
+    /// Whether some registers apply only to some models.
+    fn has_model_registers(&self) -> bool {
+        self.resolved
+            .as_ref()
+            .is_some_and(|r| r.registers.iter().any(|d| !d.models.is_empty()))
+    }
+
+    /// Remove the entities of registers this model doesn't have, from earlier runs too. Done
+    /// only once the model is known: an unknown model removes nothing.
+    fn remove_other_models(&self, ctx: &mut Ctx) {
+        let Some(model) = self.model.as_deref() else {
+            return;
+        };
+        let Some(r) = &self.resolved else {
+            return;
+        };
+        for def in r.registers.iter().filter(|d| !d.fits(Some(model))) {
+            ctx.remove_entity(&def.key);
+        }
+    }
+
+    fn add_entities(&mut self, ctx: &mut Ctx) {
+        if self.added {
+            return;
+        }
+        self.added = true;
+        // If the model is known, add the registers only it has.
+        if let Some(r) = self
+            .resolved
+            .as_ref()
+            .map(|r| r.for_model(self.model.as_deref()))
+        {
+            self.use_registers(&r);
+        }
+        self.models_applied = self.model.is_some();
+        // Removed first, so a new entity can take the id an old one had.
+        self.remove_other_models(ctx);
+        let (name, device) = self.device();
         for def in &self.registers {
-            // "Ventilation" + "Fan level" → "Ventilation fan level": ids and rules stay clear
-            // with several devices.
-            let mut def = def.clone();
-            def.name = format!("{name} {}", lower_first(&def.name));
-            ctx.add_entity(entity_for(&def, &device));
+            self.add_register(def, &name, &device, ctx);
+        }
+        // All there, unless registers for a model not yet known are still to come.
+        if self.models_applied || !self.has_model_registers() {
+            ctx.entities_done();
         }
         if self.explore_only {
             return;
@@ -748,6 +824,43 @@ impl Modbus {
             self.registers.len(),
             self.blocks.len(),
             self.poll_ms / 1_000
+        ));
+    }
+
+    /// The model became known after the entities were added: poll the registers only it has,
+    /// add their entities and remove those of other models.
+    fn apply_model(&mut self, ctx: &mut Ctx) {
+        let Some(r) = self
+            .resolved
+            .as_ref()
+            .map(|r| r.for_model(self.model.as_deref()))
+        else {
+            return;
+        };
+        self.models_applied = true;
+        let before: BTreeSet<String> = self.registers.iter().map(|d| d.key.clone()).collect();
+        self.use_registers(&r);
+        // Block and register numbers changed: start the cycle again with the new plan.
+        self.queue.retain(|j| !matches!(j, Job::Block(_)));
+        self.failing.clear();
+        self.odd_values.clear();
+        self.queue_cycle();
+        self.remove_other_models(ctx);
+        let (name, device) = self.device();
+        let new: Vec<RegisterDef> = self
+            .registers
+            .iter()
+            .filter(|d| !before.contains(&d.key))
+            .cloned()
+            .collect();
+        for def in &new {
+            self.add_register(def, &name, &device, ctx);
+        }
+        ctx.entities_done();
+        ctx.info(format!(
+            "{name}: {} more entities for the {}",
+            new.len(),
+            self.model.as_deref().unwrap_or("model")
         ));
     }
 

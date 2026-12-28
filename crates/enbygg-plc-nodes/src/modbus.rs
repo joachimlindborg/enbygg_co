@@ -254,7 +254,10 @@ pub(crate) struct BusDevice {
     /// Register key → entity id, for the node's program. Registers that only some models have
     /// are left out, so the message the node keeps doesn't change once the model is known.
     pub entity_ids: BTreeMap<String, String>,
-    model_said: bool,
+    /// The model the last named reading gave.
+    model: Option<String>,
+    /// A model value the profile doesn't name was logged.
+    model_odd: bool,
 }
 
 /// Make every device's entities, unavailable until values come. Registers that only some
@@ -297,7 +300,13 @@ pub(crate) fn reconfigure(
             }
             Some(d) => {
                 tracing::info!("plc nodes: {}: its registers changed", cfg.name);
-                let new = BusDevice::new(hass, shared, cfg);
+                let mut new = BusDevice::new(hass, shared, cfg);
+                // The unit is still the same model: its registers stay, with their ids and the
+                // user's changes, rather than going until it says its model again.
+                if let Some(m) = d.model.clone() {
+                    new.model = Some(m.clone());
+                    new.model_known(hass, &m);
+                }
                 for key in d.entities.keys() {
                     if !new.entities.contains_key(key) {
                         d.remove_entity(hass, key);
@@ -342,7 +351,8 @@ impl BusDevice {
             shared: shared.clone(),
             entities: BTreeMap::new(),
             entity_ids: BTreeMap::new(),
-            model_said: false,
+            model: None,
+            model_odd: false,
         };
         let defs: Vec<RegisterDef> = d
             .cfg
@@ -514,7 +524,42 @@ impl BusDevice {
 
     /// The device said what model it is: make the entities only it has, and drop old ones of
     /// registers it doesn't have (from before profiles said which models have them).
-    fn model_known(&mut self, hass: &Hass, model: Option<&str>) {
+    /// A reading of the model register. Each time it names another model, that model's
+    /// registers come and other models' go, so a wrong reading is put right by the next good
+    /// one. A value the profile doesn't name changes nothing: nothing is removed for it.
+    fn model_reading(&mut self, hass: &Hass, raw: &str) {
+        let named = self
+            .cfg
+            .registers
+            .identify
+            .as_ref()
+            .and_then(|i| i.values.get(raw).cloned());
+        let Some(named) = named else {
+            if !self.model_odd {
+                self.model_odd = true;
+                tracing::warn!(
+                    "plc nodes: {} on {} says model {raw}, which its profile doesn't name: \
+                     registers only some models have stay out",
+                    self.cfg.name,
+                    self.cfg.node
+                );
+            }
+            return;
+        };
+        if self.model.as_deref() == Some(named.as_str()) {
+            return;
+        }
+        tracing::info!(
+            "plc nodes: {} answers on {}: {named}",
+            self.cfg.name,
+            self.cfg.node
+        );
+        self.model = Some(named.clone());
+        self.model_known(hass, &named);
+    }
+
+    fn model_known(&mut self, hass: &Hass, model: &str) {
+        let model = Some(model);
         let defs: Vec<RegisterDef> = self
             .cfg
             .registers
@@ -523,11 +568,12 @@ impl BusDevice {
             .filter(|r| !r.models.is_empty())
             .cloned()
             .collect();
-        for def in &defs {
-            if def.fits(model) {
-                if !self.entities.contains_key(&def.key) {
-                    self.add(hass, def);
-                }
+        // Removed first, so an entity of this model can take the id another one had.
+        for def in defs.iter().filter(|d| !d.fits(model)) {
+            // A model read earlier (a wrong reading, now corrected) may have added it.
+            if self.entities.contains_key(&def.key) {
+                self.remove_entity(hass, &def.key);
+                self.entities.remove(&def.key);
                 continue;
             }
             let uid = self.unique_id(def);
@@ -542,6 +588,11 @@ impl BusDevice {
                         self.cfg.name
                     );
                 }
+            }
+        }
+        for def in defs.iter().filter(|d| d.fits(model)) {
+            if !self.entities.contains_key(&def.key) {
+                self.add(hass, def);
             }
         }
     }
@@ -586,25 +637,8 @@ pub(crate) fn apply_values(
     for d in devices.iter_mut().filter(|d| on_node(d, id, hello)) {
         let v = &values["devices"][d.cfg.key.as_str()];
         let online = v["online"] == true;
-        if online
-            && !d.model_said
-            && let Some(model) = v["values"][MODEL_KEY].as_f64()
-        {
-            d.model_said = true;
-            let raw = (model as i64).to_string();
-            let known = d
-                .cfg
-                .registers
-                .identify
-                .as_ref()
-                .and_then(|i| i.values.get(&raw).cloned());
-            tracing::info!(
-                "plc nodes: {} answers on {}: {}",
-                d.cfg.name,
-                d.cfg.node,
-                known.clone().unwrap_or_else(|| format!("model {raw}"))
-            );
-            d.model_known(hass, known.as_deref());
+        if online && let Some(model) = v["values"][MODEL_KEY].as_f64() {
+            d.model_reading(hass, &(model as i64).to_string());
         }
         for def in &d.cfg.registers.registers {
             let Some(e) = d.entities.get(&def.key) else {
@@ -723,6 +757,32 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_device_keeps_the_entities_of_its_model() {
+        let hass = Hass::new(CoreConfig::default());
+        enbygg_core::domains::setup(&hass);
+        let shared = Weak::new();
+        let vent =
+            json!({"node": "StamPLC", "name": "Ventilation", "profile": "systemair-residential"});
+        let mut buses = add_entities(&hass, &shared, list(std::slice::from_ref(&vent)));
+        buses[0].model_reading(&hass, "5"); // VTC 700
+        let id = |hass: &Hass| {
+            hass.entities()
+                .filter(|e| e.unique_id == "stamplc:ventilation:defrost_state")
+                .first()
+                .map(|e| e.entity_id.to_string())
+        };
+        let before = id(&hass).unwrap();
+        // A register is added: the device is made again, the VTC's defrosting stays as it was.
+        let mut more = vent.clone();
+        more["register"] = json!([{"key": "extra", "name": "Extra", "register": 900}]);
+        let buses = reconfigure(&hass, &shared, buses, list(&[more]));
+        assert_eq!(id(&hass).as_deref(), Some(before.as_str()));
+        assert!(hass.states().get(&before).is_some());
+        assert!(buses[0].entities.contains_key("defrost_state"));
+        assert!(buses[0].entities.contains_key("extra"));
+    }
+
+    #[test]
     fn a_new_device_list_touches_only_the_devices_that_changed() {
         let hass = Hass::new(CoreConfig::default());
         enbygg_core::domains::setup(&hass);
@@ -737,7 +797,7 @@ mod tests {
         assert_eq!(total, vent_entities + 1);
         // Mark both, to see which ones are kept rather than made again.
         for d in &mut buses {
-            d.model_said = true;
+            d.model_odd = true;
         }
 
         // Only the ventilation's parity changes: both kept, the node gets a new message.
@@ -745,7 +805,7 @@ mod tests {
         let mut even = vent.clone();
         even["parity"] = json!("even");
         let buses = reconfigure(&hass, &shared, buses, list(&[meter.clone(), even.clone()]));
-        assert!(buses.iter().all(|d| d.model_said));
+        assert!(buses.iter().all(|d| d.model_odd));
         assert_eq!(buses[1].cfg.parity, "even");
         let after = bus_message(&buses.iter().collect::<Vec<_>>());
         assert_ne!(before["hash"], after["hash"]);
@@ -757,8 +817,8 @@ mod tests {
         let mut meter2 = meter.clone();
         meter2["register"] = json!([{"key": "energy", "name": "Energy", "register": 20}]);
         let buses = reconfigure(&hass, &shared, buses, list(&[meter2, even.clone()]));
-        assert!(!buses[0].model_said);
-        assert!(buses[1].model_said);
+        assert!(!buses[0].model_odd);
+        assert!(buses[1].model_odd);
         assert_eq!(ours(&hass), total);
         assert!(hass.states().get("sensor.meter_power").is_none());
         assert!(hass.states().get("sensor.meter_energy").is_some());
