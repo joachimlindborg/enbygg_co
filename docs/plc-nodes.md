@@ -29,7 +29,9 @@ username = "enbygg"     # if the broker asks for a login
 password = "…"
 ```
 
-Restart enbygg. Its log says `plc nodes: connected to the MQTT broker`.
+Save the file. Turning on `[plc_nodes]` applies at once; turning on the built-in broker
+(`[mqtt]`) and changing the broker settings apply at the next start. The log says
+`plc nodes: connected to the MQTT broker`.
 
 ## Give a node its key
 
@@ -130,7 +132,8 @@ last ten, with the uptime they came at) and `update` (how the last firmware upda
 
 ## Look after a node from here
 
-Boards with the OTA partition table (the Waveshare Relay-1CH, firmware/plc-node/README.md) can be
+Boards with the OTA partition table (the Waveshare Relay-1CH, see
+[firmware/plc-node](https://github.com/joakimeriksson/enbygg/blob/main/firmware/plc-node/README.md)) can be
 looked after without USB once they are on the network. All of it is signed with the node's key,
 and a node without a key refuses it.
 
@@ -168,7 +171,7 @@ and watch the level rise and fall.
 
 A node with an RS-485 port (the StamPLC's PWR-485) can poll Modbus RTU devices itself: a
 ventilation unit, a heat pump, an energy meter. It uses the same profiles as the
-[Modbus plugin](../crates/enbygg-modbus/profiles), and keeps polling when Wi-Fi or enbygg is
+[Modbus plugin](guide/plugins/modbus.md) ([the profiles](https://github.com/joakimeriksson/enbygg/blob/main/crates/enbygg-modbus/profiles)), and keeps polling when Wi-Fi or enbygg is
 down. In `enbygg.toml`:
 
 ```toml
@@ -215,7 +218,7 @@ switch next to the connector adds 120 Ω termination: turn it on when the StamPL
 of a long cable; on a short cable to one device it usually works either way.
 
 The Waveshare ESP32-S3-Relay-1CH has the same port on its A+ and B- terminals
-(firmware/plc-node/README.md).
+([firmware/plc-node](https://github.com/joakimeriksson/enbygg/blob/main/firmware/plc-node/README.md)).
 
 ### Find a device's registers: scan
 
@@ -248,7 +251,7 @@ Then call `plc_nodes.modbus_scan` (Developer tools → Actions, or the API) with
 
 Turn what you find into `register` entries next to the device (or into a profile for your model).
 For a device on Modbus TCP, or behind a TCP gateway, the Modbus plugin has the same two services,
-`modbus.find` and `modbus.scan` (see the README).
+`modbus.find` and `modbus.scan` (see [Modbus](guide/plugins/modbus.md#explore-a-device-nobody-documented)).
 
 ### Find the devices on a bus
 
@@ -267,7 +270,7 @@ whether the device's Modbus is turned on.
 
 ## Real hardware
 
-The firmware is in [`firmware/plc-node`](../firmware/plc-node/README.md): Rust on ESP-IDF, for
+The firmware is in [`firmware/plc-node`](https://github.com/joakimeriksson/enbygg/blob/main/firmware/plc-node/README.md): Rust on ESP-IDF, for
 the ESP32-S3, either generic pins or the M5Stack StamPLC with its relays, buttons, screen and
 RS-485 port. Flash it, then set it up over
 its serial console:

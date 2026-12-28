@@ -29,6 +29,7 @@ enbygg-plugin-ntfy = { path = "plugins/ntfy" }
 enbygg-plugin-shelly = { path = "plugins/shelly" }
 enbygg-plc-node = { path = "crates/enbygg-plc-node" }
 enbygg-plc-nodes = { path = "crates/enbygg-plc-nodes" }
+enbygg-docs = { path = "crates/enbygg-docs" }
 enbygg-rules = { path = "crates/enbygg-rules", default-features = false }
 enbygg-rules-dsl = { path = "crates/enbygg-rules-dsl" }
 
@@ -45,6 +46,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "signal", "fs"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["fs"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
 

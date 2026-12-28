@@ -273,8 +273,11 @@ and by the architecture check. To build it into the binary:
    #[cfg(feature = "acme")]
    out.push(enbygg_plugin_host::native::<enbygg_plugin_acme::Acme>());
    ```
-4. **A README section** under Plugins: what it supports, its settings, and anything the user
-   must do on the device first.
+4. **A page in the guide**, `docs/guide/plugins/<id>.md`, listed in `NAV` in
+   `crates/enbygg-docs/src/lib.rs` and in the table on `docs/guide/plugins/index.md`: what it
+   supports, its settings, and anything the user must do on the device first. The docs crate's
+   tests fail if the page isn't listed or a link on it leads nowhere. Map Home Assistant's
+   `/integrations/<domain>` help path to it in `for_ha` if HA has the same integration.
 
 `python3 scripts/check-architecture.py` tells you if step 2 is missing.
 
@@ -305,4 +308,4 @@ unavailable meanwhile. The host's tests also run the built `.wasm` files when th
 - [ ] Secrets only in `ctx.store`, never in logs.
 - [ ] Tests with recorded device replies; `cargo clippy -- -D warnings` clean, also for
       `--target wasm32-unknown-unknown`.
-- [ ] Registered in the binary, and a README section.
+- [ ] Registered in the binary, and a page in the guide.

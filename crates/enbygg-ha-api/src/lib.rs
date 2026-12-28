@@ -3,7 +3,9 @@
 
 pub mod auth;
 pub mod brand;
+pub mod clean;
 pub mod data;
+pub mod docs;
 pub mod form;
 pub mod frontend;
 pub mod history;

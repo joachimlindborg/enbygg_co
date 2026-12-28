@@ -24,12 +24,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROTOCOLS = {"enbygg-mqtt", "enbygg-modbus"}
 ALLOWED = {
     "enbygg-ids": set(),
+    "enbygg-docs": set(),
     "enbygg-plugin": set(),
     "enbygg-mqtt": set(),
     "enbygg-modbus": set(),
     "enbygg-core": {"enbygg-ids"},
     "enbygg-history": {"enbygg-core"},
-    "enbygg-ha-api": {"enbygg-core", "enbygg-history"},
+    "enbygg-ha-api": {"enbygg-core", "enbygg-history", "enbygg-docs"},
     "enbygg-rules": {"enbygg-core", "enbygg-ids"},
     "enbygg-rules-dsl": {"enbygg-rules", "enbygg-ids"},
     "enbygg-rules-wasm": {"enbygg-rules", "enbygg-rules-dsl"},
@@ -56,6 +57,7 @@ PURE = [
     ("enbygg-rules-dsl", []),
     ("enbygg-rules-wasm", []),
     ("enbygg-plc-node", []),
+    ("enbygg-docs", []),
 ]
 IO_CRATES = {"tokio", "mio", "socket2", "hyper", "axum", "reqwest", "rustls", "tokio-tungstenite"}
 

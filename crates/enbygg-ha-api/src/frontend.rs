@@ -33,6 +33,7 @@ const PANEL_PATHS: &[&str] = &[
     "graphs",
     "plc",
     "heatpump",
+    "guide",
     "notfound",
     "_my_redirect",
 ];
@@ -41,8 +42,9 @@ pub struct Frontend {
     root: PathBuf,
     index_html: String,
     authorize_html: String,
-    /// The frontend chunk with enbygg's sidebar title: (file name, contents).
-    sidebar_chunk: Option<(String, String)>,
+    /// Frontend files enbygg changed (Home Assistant's links taken out, the sidebar title):
+    /// (path under the frontend directory, gzipped contents). Served in place of the originals.
+    patched: Vec<(String, axum::body::Bytes)>,
 }
 
 impl Frontend {
@@ -53,8 +55,84 @@ impl Frontend {
             root: root.to_path_buf(),
             index_html: crate::brand::rebrand_html(&render_index(&template), false),
             authorize_html: crate::brand::rebrand_html(&authorize, true),
-            sidebar_chunk: crate::brand::patch_sidebar(&root.join("frontend_latest")),
+            patched: patch_files(root),
         })
+    }
+}
+
+/// Every JavaScript file of the frontend with Home Assistant's links rewritten
+/// ([`crate::clean`]) or its sidebar title changed.
+fn patch_files(root: &Path) -> Vec<(String, axum::body::Bytes)> {
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    for dir in ["frontend_latest", "frontend_es5"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".js") {
+                continue;
+            }
+            let Ok(js) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let cleaned = crate::clean::clean(&js);
+            let base = cleaned.as_deref().unwrap_or(&js);
+            let titled = crate::brand::retitle(base);
+            if let Some(text) = titled.or(cleaned) {
+                match gzip(text.as_bytes()) {
+                    Ok(gz) => out.push((format!("{dir}/{name}"), gz.into())),
+                    Err(e) => tracing::warn!("frontend: {dir}/{name}: {e}"),
+                }
+            }
+        }
+    }
+    tracing::debug!(
+        "frontend: {} files rewritten without Home Assistant's links in {} ms",
+        out.len(),
+        started.elapsed().as_millis()
+    );
+    out
+}
+
+fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(bytes)?;
+    z.finish()
+}
+
+/// A patched file: gzipped as kept, or unpacked for the rare client that can't take gzip.
+fn patched_response(gz: axum::body::Bytes, headers: &axum::http::HeaderMap) -> Response {
+    let gzip_ok = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("gzip"));
+    let js = "text/javascript; charset=utf-8";
+    if gzip_ok {
+        return (
+            [
+                (header::CONTENT_TYPE, js),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            gz,
+        )
+            .into_response();
+    }
+    use std::io::Read as _;
+    let mut text = Vec::new();
+    match flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut text) {
+        Ok(_) => (
+            [
+                (header::CONTENT_TYPE, js),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            text,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -82,7 +160,9 @@ fn render_index(page: &str) -> String {
 /// get one.
 pub fn routes(frontend: Option<Arc<Frontend>>) -> Router<AppState> {
     let Some(fe) = frontend else {
-        return Router::new().route("/", get(no_frontend));
+        return Router::new()
+            .route("/", get(no_frontend))
+            .merge(crate::docs::routes());
     };
     let root = fe.root.clone();
     let file = |name: &str| {
@@ -97,6 +177,7 @@ pub fn routes(frontend: Option<Arc<Frontend>>) -> Router<AppState> {
     };
     let authorize = fe.authorize_html.clone();
     let mut router = crate::brand::routes()
+        .merge(crate::docs::routes())
         .route(
             "/auth/authorize",
             get(move || {
@@ -118,18 +199,12 @@ pub fn routes(frontend: Option<Arc<Frontend>>) -> Router<AppState> {
             "/.well-known/change-password",
             get(|| async { Redirect::to("/profile") }),
         );
-    if let Some((name, js)) = fe.sidebar_chunk.clone() {
-        let js = axum::body::Bytes::from(js);
+    for (path, gz) in fe.patched.clone() {
         router = router.route(
-            &format!("/frontend_latest/{name}"),
-            get(move || {
-                let js = js.clone();
-                async move {
-                    (
-                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                        js,
-                    )
-                }
+            &format!("/{path}"),
+            get(move |headers: axum::http::HeaderMap| {
+                let gz = gz.clone();
+                async move { patched_response(gz, &headers) }
             }),
         );
     }
@@ -304,6 +379,17 @@ pub fn panels(history: bool, rules: bool, heat_pump: bool) -> Value {
         hp["config"] = json!({"url": "/enbygg/heatpump"});
         list.push(hp);
     }
+    // The guide, at the bottom of the sidebar's own pages.
+    let mut guide = panel_json(
+        "iframe",
+        Some("mdi:book-open-variant"),
+        Some("Docs"),
+        false,
+        true,
+    );
+    guide["url_path"] = "guide".into();
+    guide["config"] = json!({"url": "/docs/"});
+    list.push(guide);
     let mut m = serde_json::Map::new();
     for p in list {
         if let Some(name) = p["url_path"].as_str() {
@@ -339,6 +425,7 @@ mod tests {
         assert_eq!(p["plc"]["require_admin"], true);
         assert!(panels(true, false, false).get("plc").is_none());
         assert_eq!(p["graphs"]["config"]["url"], "/enbygg/history");
+        assert_eq!(p["guide"]["config"]["url"], "/docs/");
         assert!(panels(false, false, false).get("history").is_none());
         assert!(p.get("heatpump").is_none());
         assert_eq!(
