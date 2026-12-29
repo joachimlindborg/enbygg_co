@@ -55,6 +55,9 @@ const T_TIMEOUT: u32 = 2;
 const T_RECONNECT: u32 = 3;
 /// A find or scan has run as long as it may.
 const T_DEADLINE: u32 = 4;
+/// The model register is read again this long after a first answer, while the entities wait.
+const T_IDENTIFY: u32 = 5;
+const IDENTIFY_AGAIN_MS: u64 = 3_000;
 const DEFAULT_POLL_MS: u64 = 10_000;
 const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 const MAX_BACKOFF_MS: u64 = 60_000;
@@ -132,11 +135,30 @@ pub struct Modbus {
     profile: Option<Profile>,
     registers: Vec<RegisterDef>,
     blocks: Vec<Block>,
+    /// The checked registers, before the model is known: some apply only to some models.
+    resolved: Option<Resolved>,
     device_name: Option<String>,
     room: Option<String>,
     model: Option<String>,
     version: Vec<u16>,
     added: bool,
+    /// The model register has given its answer (named or not), so it isn't read again.
+    model_done: bool,
+    /// The registers only some models have are in use: the model is known.
+    models_applied: bool,
+    /// A failed read of the model register was logged (once; it is retried, less and less often).
+    model_warned: bool,
+    /// The model register's last answer: a model counts once it reads the same twice in a row,
+    /// a few seconds apart (a poll cycle apart once the entities are there), so a unit that
+    /// answers zeros for a while at start isn't taken for another model.
+    model_seen: Option<u16>,
+    /// Answers of the model register that haven't settled yet, while the entities wait.
+    model_reads: u8,
+    /// Failed reads of the model register in a row, and the cycle it is read again at.
+    model_fails: u32,
+    model_retry: u64,
+    /// The name the entities were added with, kept when the model is learned later.
+    entity_name: Option<String>,
     connected: bool,
     stopped: bool,
     buf: Vec<u8>,
@@ -288,7 +310,8 @@ impl Plugin for Modbus {
                     self.host, self.port, self.unit
                 ));
                 if self.added {
-                    self.queue_cycle();
+                    self.resume_model(ctx);
+                    self.start_cycle();
                 } else if self.identify().is_some() {
                     self.queue.push_back(Job::Identify);
                 } else {
@@ -311,11 +334,17 @@ impl Plugin for Modbus {
             Event::Timer { id: T_POLL } => {
                 self.poll_armed = false;
                 if self.connected {
-                    self.queue_cycle();
+                    self.start_cycle();
                     self.pump(ctx);
                 }
             }
             Event::Timer { id: T_TIMEOUT } => self.timed_out(ctx),
+            Event::Timer { id: T_IDENTIFY } => {
+                if self.connected && !self.added && !self.queue.contains(&Job::Identify) {
+                    self.queue.push_front(Job::Identify);
+                    self.pump(ctx);
+                }
+            }
             Event::Timer { id: T_DEADLINE } => {
                 if let Some(s) = self.survey.as_mut() {
                     s.stop();
@@ -383,9 +412,14 @@ impl Modbus {
         }
         let resolved = Resolved::new(self.profile.as_ref(), extra, offset, self.allow_persistent)?;
         self.offset = resolved.offset;
-        self.blocks = resolved.plan();
-        self.registers = resolved.registers;
+        self.use_registers(&resolved.for_model(None));
+        self.resolved = Some(resolved);
         Ok(())
+    }
+
+    fn use_registers(&mut self, r: &Resolved) {
+        self.blocks = r.plan();
+        self.registers = r.registers.clone();
     }
 
     fn identify(&self) -> Option<&profile::Identify> {
@@ -394,6 +428,20 @@ impl Modbus {
 
     fn address(&self, register: u16) -> Option<u16> {
         u16::try_from(i64::from(register) + i64::from(self.offset)).ok()
+    }
+
+    /// A poll cycle; while the model register hasn't answered, it is read first (after failed
+    /// reads, every 2nd, 4th … 32nd cycle, so a register that never answers costs little).
+    fn start_cycle(&mut self) {
+        if self.added
+            && !self.model_done
+            && self.cycles >= self.model_retry
+            && self.identify().is_some()
+            && !self.queue.contains(&Job::Identify)
+        {
+            self.queue.push_back(Job::Identify);
+        }
+        self.queue_cycle();
     }
 
     fn queue_cycle(&mut self) {
@@ -538,7 +586,24 @@ impl Modbus {
                 let id = self.identify().cloned();
                 let mut versions = false;
                 match (result, id) {
+                    (Ok(Response::Registers(w)), Some(_))
+                        if self.model_seen != Some(w.get(0).unwrap_or(0)) =>
+                    {
+                        // A first or changed answer: read it again before trusting it, a few
+                        // seconds later while the entities wait for it (up to four times),
+                        // else at the next cycle.
+                        self.model_seen = Some(w.get(0).unwrap_or(0));
+                        self.model_fails = 0;
+                        self.model_reads = self.model_reads.saturating_add(1);
+                        if !self.added && self.model_reads < 4 {
+                            ctx.timer(T_IDENTIFY, IDENTIFY_AGAIN_MS);
+                            return;
+                        }
+                    }
                     (Ok(Response::Registers(w)), Some(id)) => {
+                        // The same answer twice, named or not, is final: only a failed or
+                        // changing read is tried again.
+                        self.model_done = true;
                         let v = w.get(0).unwrap_or(0);
                         match id.values.get(&v.to_string()) {
                             Some(model) => {
@@ -547,25 +612,36 @@ impl Modbus {
                             }
                             None if !id.values.is_empty() => ctx.warn(format!(
                                 "the model register says {v}, which the profile doesn't know: \
-                                 is this the right profile, and the right `offset`?"
+                                 is this the right profile, and the right `offset`? Registers \
+                                 only some models have stay out"
                             )),
                             None => {}
                         }
-                        for i in 0..id.version.len() {
-                            self.queue.push_back(Job::Version(i));
-                            versions = true;
+                        if self.version.is_empty() {
+                            for i in 0..id.version.len() {
+                                self.queue.push_back(Job::Version(i));
+                                versions = true;
+                            }
                         }
                     }
-                    (Err(e), _) if unit_silent(&e) => self.unit_silent(&e, ctx),
-                    (Err(e), _) => ctx.warn(format!(
-                        "could not read the model register: {}",
-                        explain(&e)
-                    )),
-                    _ => {}
+                    (Err(e), _) => {
+                        // Logged once. A unit that answers nothing at all is reported by the
+                        // block reads; this read alone doesn't mark it down.
+                        self.model_fails = self.model_fails.saturating_add(1);
+                        self.model_retry = self.cycles + (1u64 << self.model_fails.min(5));
+                        if !self.model_warned {
+                            self.model_warned = true;
+                            ctx.warn(format!(
+                                "could not read the model register: {}; it is tried again now \
+                                 and then, and registers only some models have wait for it",
+                                explain(&e)
+                            ));
+                        }
+                    }
+                    _ => self.model_done = true,
                 }
                 if !versions {
-                    self.add_entities(ctx);
-                    self.queue_cycle();
+                    self.identified(ctx);
                 }
             }
             Job::Version(i) => {
@@ -574,8 +650,7 @@ impl Modbus {
                 }
                 let last = self.identify().map_or(0, |id| id.version.len());
                 if i + 1 >= last {
-                    self.add_entities(ctx);
-                    self.queue_cycle();
+                    self.identified(ctx);
                 }
             }
             Job::Block(i) => match result {
@@ -683,11 +758,36 @@ impl Modbus {
         }
     }
 
-    fn add_entities(&mut self, ctx: &mut Ctx) {
-        if self.added {
+    /// After a reconnect: the model was settled but the version reads (and so `identified`)
+    /// were cut off by the lost connection. Read the versions again, or apply the model.
+    fn resume_model(&mut self, ctx: &mut Ctx) {
+        if !self.model_done || self.models_applied {
             return;
         }
-        self.added = true;
+        let versions = self.identify().map_or(0, |id| id.version.len());
+        if self.version.len() < versions {
+            self.version.clear();
+            for i in 0..versions {
+                self.queue.push_back(Job::Version(i));
+            }
+        } else if self.model.is_some() {
+            self.apply_model(ctx);
+        }
+    }
+
+    /// The model register answered (or failed): add the entities the first time, and the
+    /// registers only this model has once the model is known.
+    fn identified(&mut self, ctx: &mut Ctx) {
+        if !self.added {
+            self.add_entities(ctx);
+            self.queue_cycle();
+        } else if self.model.is_some() && !self.models_applied {
+            self.apply_model(ctx);
+        }
+    }
+
+    /// The device's name, and its description for its entities.
+    fn device(&self) -> (String, DeviceDesc) {
         let p = self.profile.as_ref();
         let name = self
             .device_name
@@ -718,12 +818,51 @@ impl Modbus {
         if let Some(r) = &self.room {
             device = device.room(r);
         }
+        (name, device)
+    }
+
+    fn add_register(&self, def: &RegisterDef, name: &str, device: &DeviceDesc, ctx: &mut Ctx) {
+        // "Ventilation" + "Fan level" → "Ventilation fan level": ids and rules stay clear
+        // with several devices.
+        let mut def = def.clone();
+        def.name = format!("{name} {}", lower_first(&def.name));
+        ctx.add_entity(entity_for(&def, device));
+    }
+
+    /// Remove the entities of registers this model doesn't have, from earlier runs too. Done
+    /// only once the model is known: an unknown model removes nothing.
+    fn remove_other_models(&self, ctx: &mut Ctx) {
+        let Some(model) = self.model.as_deref() else {
+            return;
+        };
+        let Some(r) = &self.resolved else {
+            return;
+        };
+        for def in r.registers.iter().filter(|d| !d.fits(Some(model))) {
+            ctx.remove_entity(&def.key);
+        }
+    }
+
+    fn add_entities(&mut self, ctx: &mut Ctx) {
+        if self.added {
+            return;
+        }
+        self.added = true;
+        // If the model is known, add the registers only it has.
+        if let Some(r) = self
+            .resolved
+            .as_ref()
+            .map(|r| r.for_model(self.model.as_deref()))
+        {
+            self.use_registers(&r);
+        }
+        self.models_applied = self.model.is_some();
+        // Removed first, so a new entity can take the id an old one had.
+        self.remove_other_models(ctx);
+        let (name, device) = self.device();
+        self.entity_name = Some(name.clone());
         for def in &self.registers {
-            // "Ventilation" + "Fan level" → "Ventilation fan level": ids and rules stay clear
-            // with several devices.
-            let mut def = def.clone();
-            def.name = format!("{name} {}", lower_first(&def.name));
-            ctx.add_entity(entity_for(&def, &device));
+            self.add_register(def, &name, &device, ctx);
         }
         if self.explore_only {
             return;
@@ -733,6 +872,44 @@ impl Modbus {
             self.registers.len(),
             self.blocks.len(),
             self.poll_ms / 1_000
+        ));
+    }
+
+    /// The model became known after the entities were added: poll the registers only it has,
+    /// add their entities and remove those of other models.
+    fn apply_model(&mut self, ctx: &mut Ctx) {
+        let Some(r) = self
+            .resolved
+            .as_ref()
+            .map(|r| r.for_model(self.model.as_deref()))
+        else {
+            return;
+        };
+        self.models_applied = true;
+        let before: BTreeSet<String> = self.registers.iter().map(|d| d.key.clone()).collect();
+        self.use_registers(&r);
+        // Block and register numbers changed: start the cycle again with the new plan.
+        self.queue.retain(|j| !matches!(j, Job::Block(_)));
+        self.failing.clear();
+        self.odd_values.clear();
+        self.queue_cycle();
+        self.remove_other_models(ctx);
+        // The entities already there keep their names: the new ones are named the same way.
+        let (fresh, device) = self.device();
+        let name = self.entity_name.clone().unwrap_or(fresh);
+        let new: Vec<RegisterDef> = self
+            .registers
+            .iter()
+            .filter(|d| !before.contains(&d.key))
+            .cloned()
+            .collect();
+        for def in &new {
+            self.add_register(def, &name, &device, ctx);
+        }
+        ctx.info(format!(
+            "{name}: {} more entities for the {}",
+            new.len(),
+            self.model.as_deref().unwrap_or("model")
         ));
     }
 
@@ -949,6 +1126,7 @@ impl Modbus {
         ctx.cancel_timer(T_TIMEOUT);
         ctx.cancel_timer(T_POLL);
         ctx.cancel_timer(T_DEADLINE);
+        ctx.cancel_timer(T_IDENTIFY);
         self.poll_armed = false;
         if let Some(s) = self.survey.take() {
             ctx.reply(

@@ -143,6 +143,20 @@ impl Hass {
         }
     }
 
+    /// The integration no longer provides the entity, but its registry entry stays (the user
+    /// renamed it or gave it a room): its state becomes the same `unavailable` placeholder as
+    /// at start, so the user can delete it, and a later entity with the same unique id takes
+    /// it over. The integration must already have taken it out of its domain, so it takes no
+    /// more commands.
+    pub fn release_entity(&self, entity_id: &str) {
+        match self.entities().get(entity_id) {
+            Some(e) => self.write_restored(&e),
+            None => {
+                self.states().remove(entity_id, Context::default());
+            }
+        }
+    }
+
     /// `unavailable` with what the registry knows (`restored: true`), for an entity no
     /// integration provides right now.
     fn write_restored(&self, e: &EntityEntry) {

@@ -98,7 +98,10 @@ fn config(bus: bool) -> NodeConfig {
 /// The `bus` message enbygg sends for one VTC 700 at unit 1.
 fn bus_message() -> Json {
     let p = profile::parse(profile::builtin("systemair-residential").unwrap()).unwrap();
-    let r = Resolved::new(Some(&p), vec![], None, false).unwrap();
+    // As the server sends it.
+    let r = Resolved::new(Some(&p), vec![], None, false)
+        .unwrap()
+        .for_node();
     json!({
         "baud": 9600,
         "parity": "none",

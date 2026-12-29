@@ -450,6 +450,19 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         json!({"node": "StamPLC", "name": "Mystery box", "unit": 2}),
     ])
     .unwrap();
+    // Left over from when every unit got the VR/VTR defrosting entity.
+    let old = enbygg_core::registry::NewEntry {
+        platform: crate::PLATFORM.into(),
+        unique_id: "stamplc:ventilation:defrost_state_vr".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", old, "ventilation_defrosting_vr", |_| false)
+        .unwrap();
     crate::start(
         &hass,
         PlcNodesConfig {
@@ -461,11 +474,13 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         },
     )
     .unwrap();
-    // The entities exist before the node has said anything.
+    // The entities exist before the node has said anything, apart from those only some
+    // models have.
     assert_eq!(
         state(&hass, "sensor.ventilation_supply_air_temperature").as_deref(),
         Some("unavailable")
     );
+    assert!(state(&hass, "sensor.ventilation_defrosting").is_none());
     // Firmware serving is off here (port 0), but network settings are not tied to it.
     assert!(hass.services().has("plc_nodes", "settings"));
     assert!(!hass.services().has("plc_nodes", "update_firmware"));
@@ -493,6 +508,12 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_outdoor_air_temperature").as_deref(),
         Some("-3.5")
     );
+    // The unit said it is a VTC 700: its defrosting entity comes. The VR/VTR one goes once a
+    // second reading agrees (below; the unit test of the model shows it set aside till then).
+    until("the VTC's defrosting", || {
+        state(&hass, "sensor.ventilation_defrosting").filter(|s| s == "Not defrosting")
+    })
+    .await;
     assert_eq!(
         state(&hass, "select.ventilation_fan_level").as_deref(),
         Some("Normal")
@@ -526,6 +547,12 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_supply_air_temperature").filter(|s| s == "20.1")
     })
     .await;
+    // Those values said VTC 700 again: now the leftover VR/VTR entry goes.
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id.ends_with(":defrost_state_vr"))
+            .is_empty()
+    );
 
     // A register scan reads the range through the node, skipping what the unit refuses.
     let scan = |first: u16, last: u16| {
@@ -833,4 +860,161 @@ async fn reqwest_free_get(port: u16, path: &str) -> String {
     let mut out = Vec::new();
     s.read_to_end(&mut out).await.unwrap();
     String::from_utf8_lossy(&out[..out.len().min(200)]).to_string()
+}
+
+#[tokio::test]
+async fn a_model_the_profile_doesnt_name_removes_nothing_and_a_wrong_one_is_put_right() {
+    let hass = Hass::new(CoreConfig::default());
+    let devices = crate::modbus::devices(&[json!({
+        "node": "StamPLC",
+        "name": "Ventilation",
+        "profile": "systemair-residential",
+    })])
+    .unwrap();
+    let mut devs = crate::modbus::add_entities(&hass, &std::sync::Weak::new(), devices);
+    let hello = json!({"name": "StamPLC"});
+    let model = |raw: i64| {
+        json!({"devices": {"ventilation": {"online": true, "values": {
+            enbygg_plc_node::bus::MODEL_KEY: raw,
+        }}}})
+    };
+    let ids = |hass: &Hass, key: &str| {
+        hass.entities()
+            .filter(|e| e.unique_id.ends_with(&format!(":{key}")))
+            .len()
+    };
+    let values = |devs: &mut Vec<_>, raw: i64| {
+        crate::modbus::apply_values(&hass, devs, "stamplc", &hello, &model(raw))
+    };
+    // An earlier run left a VR entry. A first reading of 0 (a VR 400, wrong: the unit answers
+    // 0 at boot) adds the VR's entities but deletes nothing.
+    let leftover = enbygg_core::registry::NewEntry {
+        platform: crate::PLATFORM.into(),
+        unique_id: "stamplc:ventilation:defrost_state_vr".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", leftover, "old_vr_defrost", |_| false)
+        .unwrap();
+    assert!(values(&mut devs, 0));
+    assert_eq!(ids(&hass, "rotor_state"), 1);
+    // Then 5, a VTC 700, used at once: its defrosting comes and the program is told. The VR's
+    // entities are set aside (unavailable), not deleted, until a second reading agrees.
+    assert!(values(&mut devs, 5));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    assert_eq!(ids(&hass, "rotor_state"), 1);
+    assert!(devs[0].entity_ids.contains_key("defrost_state"));
+    assert!(!devs[0].entity_ids.contains_key("rotor_state"));
+    let rotor = hass
+        .entities()
+        .filter(|e| e.unique_id.ends_with(":rotor_state"))[0]
+        .entity_id
+        .to_string();
+    assert_eq!(state(&hass, &rotor).as_deref(), Some("unavailable"));
+    // 5 again: sure now, so other models' entries go, the earlier run's too.
+    assert!(!values(&mut devs, 5));
+    assert_eq!(ids(&hass, "rotor_state"), 0);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 0);
+    // A value the profile doesn't name (a bad reading, or an unknown firmware): nothing goes.
+    assert!(!values(&mut devs, 99));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    // One wrong named reading between right ones changes nothing.
+    assert!(!values(&mut devs, 1));
+    assert!(!values(&mut devs, 5));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 0);
+    // Two in a row do: the VR's entity comes, the VTC's goes.
+    assert!(!values(&mut devs, 1));
+    assert!(values(&mut devs, 1));
+    assert_eq!(ids(&hass, "defrost_state"), 0);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 1);
+    assert!(devs[0].entity_ids.contains_key("defrost_state_vr"));
+    assert!(!devs[0].entity_ids.contains_key("defrost_state"));
+    // The user renames the VR's entity. Back to a VTC: it stays, unavailable, with its name.
+    let vr = hass
+        .entities()
+        .filter(|e| e.unique_id.ends_with(":defrost_state_vr"))[0]
+        .entity_id
+        .to_string();
+    let patch = enbygg_core::registry::EntityPatch {
+        name: Some(Some("VR defrost".into())),
+        ..Default::default()
+    };
+    hass.entities().update(&vr, patch).unwrap();
+    values(&mut devs, 5);
+    assert!(values(&mut devs, 5));
+    assert_eq!(ids(&hass, "defrost_state"), 1);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 1);
+    assert_eq!(state(&hass, &vr).as_deref(), Some("unavailable"));
+    assert_eq!(
+        hass.entities().get(&vr).and_then(|e| e.name),
+        Some("VR defrost".into())
+    );
+    // The device page shows the model two readings agreed on.
+    let device = hass.devices().list();
+    assert_eq!(device[0].model.as_deref(), Some("VTC 700"));
+    // The user can delete the kept entity, though its integration still runs.
+    assert!(hass.remove_entity(&vr).is_ok());
+}
+
+#[tokio::test]
+async fn a_unit_that_answered_before_gives_its_models_entities_to_the_program_at_once() {
+    let hass = Hass::new(CoreConfig::default());
+    let devices = || {
+        crate::modbus::devices(&[json!({
+            "node": "StamPLC",
+            "name": "Ventilation",
+            "profile": "systemair-residential",
+        })])
+        .unwrap()
+    };
+    let hello = json!({"name": "StamPLC"});
+    let vtc = json!({"devices": {"ventilation": {"online": true, "values": {
+        enbygg_plc_node::bus::MODEL_KEY: 5,
+    }}}});
+    let mut devs = crate::modbus::add_entities(&hass, &std::sync::Weak::new(), devices());
+    assert!(!devs[0].entity_ids.contains_key("defrost_state"));
+    assert!(crate::modbus::apply_values(
+        &hass, &mut devs, "stamplc", &hello, &vtc
+    ));
+    assert!(!crate::modbus::apply_values(
+        &hass, &mut devs, "stamplc", &hello, &vtc
+    ));
+    let first = devs[0].entity_ids.clone();
+    // An entry of another model the user changed (kept from a wrong reading once) doesn't go
+    // into the next start's message: the device remembers it is a VTC 700.
+    let kept = enbygg_core::registry::NewEntry {
+        platform: crate::PLATFORM.into(),
+        unique_id: "stamplc:ventilation:defrost_state_vr".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    let (kept, _) = hass
+        .entities()
+        .get_or_create("sensor", kept, "vr_defrost", |_| false)
+        .unwrap();
+    let patch = enbygg_core::registry::EntityPatch {
+        name: Some(Some("VR defrost".into())),
+        ..Default::default()
+    };
+    hass.entities().update(kept.as_str(), patch).unwrap();
+    // The next start: the entry an earlier run made is in the node's message from the start,
+    // so the message the node keeps doesn't change when the model is read again.
+    drop(devs);
+    for s in hass.states().all() {
+        hass.states()
+            .remove(s.entity_id.as_str(), Default::default());
+    }
+    let mut devs = crate::modbus::add_entities(&hass, &std::sync::Weak::new(), devices());
+    assert_eq!(devs[0].entity_ids, first);
+    assert!(!crate::modbus::apply_values(
+        &hass, &mut devs, "stamplc", &hello, &vtc
+    ));
 }

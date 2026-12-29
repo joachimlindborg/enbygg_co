@@ -16,7 +16,7 @@ manufacturer = "Systemair"
 # The manual numbers registers from 1: register 101 is protocol address 100.
 offset = -1
 max_block = 20
-max_gap = 3
+max_gap = 5
 notes = "Unlisted registers read as 0, so a wrong offset gives quiet nonsense, not errors."
 
 [identify]
@@ -62,6 +62,58 @@ name = "Extract fan speed"
 register = 112
 unit = "rpm"
 icon = "mdi:fan"
+
+# Airflow set for each fan level, supply and extract. The unit is the "Airflow unit" register:
+# l/s or m³/h, as set on the unit, so these have none of their own.
+
+[[register]]
+key = "airflow_unit"
+name = "Airflow unit"
+register = 108
+values = { 0 = "l/s", 1 = "m³/h" }
+diagnostic = true
+
+[[register]]
+key = "supply_airflow_low"
+name = "Supply airflow at Low"
+register = 102
+icon = "mdi:weather-windy"
+diagnostic = true
+
+[[register]]
+key = "extract_airflow_low"
+name = "Extract airflow at Low"
+register = 103
+icon = "mdi:weather-windy"
+diagnostic = true
+
+[[register]]
+key = "supply_airflow_normal"
+name = "Supply airflow at Normal"
+register = 104
+icon = "mdi:weather-windy"
+diagnostic = true
+
+[[register]]
+key = "extract_airflow_normal"
+name = "Extract airflow at Normal"
+register = 105
+icon = "mdi:weather-windy"
+diagnostic = true
+
+[[register]]
+key = "supply_airflow_high"
+name = "Supply airflow at High"
+register = 106
+icon = "mdi:weather-windy"
+diagnostic = true
+
+[[register]]
+key = "extract_airflow_high"
+name = "Extract airflow at High"
+register = 107
+icon = "mdi:weather-windy"
+diagnostic = true
 
 [[register]]
 key = "supply_fan_output"
@@ -137,6 +189,28 @@ register = 207
 icon = "mdi:thermometer"
 diagnostic = true
 
+# The manual gives no scaling for the set point, but it is in tenths like the levels it comes
+# from (209–213): a VR 700 at level 1 (12.0 °C) reads 120.
+[[register]]
+key = "temperature_setpoint"
+name = "Temperature set point"
+register = 208
+type = "i16"
+scale = 0.1
+unit = "°C"
+device_class = "temperature"
+precision = 1
+
+[[register]]
+key = "frost_protection_level"
+name = "Frost protection level"
+register = 206
+scale = 0.1
+unit = "°C"
+device_class = "temperature"
+precision = 0
+diagnostic = true
+
 # Heater
 
 [[register]]
@@ -153,14 +227,45 @@ register = 751
 bit = 1
 device_class = "heat"
 
-# Defrosting (VTC)
+# Rotor: the rotating heat exchanger of VR, VSR and VTR units. VTC units have a counterflow
+# exchanger, so they get none of these.
+
+[[register]]
+key = "rotor_state"
+name = "Rotor"
+register = 351
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VSR 150", "VSR 300", "VSR 300 DE", "VSR 500", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
+icon = "mdi:sync"
+values = { 0 = "Normal", 1 = "Rotor fault assumed", 2 = "Rotor fault detected", 3 = "Summer mode pending", 4 = "Summer mode", 5 = "Leaving manual summer mode", 6 = "Manual summer mode", 7 = "Cleaning in summer mode", 8 = "Cleaning in manual summer mode", 9 = "Fans off", 10 = "Cleaning with fans off", 11 = "Rotor fault cleared" }
+
+[[register]]
+key = "rotor_relay"
+name = "Rotor relay"
+register = 352
+bit = 0
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VSR 150", "VSR 300", "VSR 300 DE", "VSR 500", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
+device_class = "running"
+diagnostic = true
+
+# Defrosting: VTC units use 651, VR and VTR units 671. Each becomes an entity only on the models
+# that have it.
 
 [[register]]
 key = "defrost_state"
 name = "Defrosting"
 register = 651
+models = ["VTC 200", "VTC 300", "VTC 700"]
 icon = "mdi:snowflake-melt"
 values = { 0 = "Not defrosting", 1 = "Reduced flow", 2 = "Bypass", 3 = "Stopped", 4 = "Defrost error" }
+
+[[register]]
+key = "defrost_state_vr"
+name = "Defrosting"
+register = 671
+# The manual lists 671 for VR and VTR units; it doesn't say which register VSR units use.
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
+icon = "mdi:snowflake-melt"
+values = { 0 = "Inactive", 1 = "Low temperature", 2 = "Defrosting" }
 
 # Damper
 
@@ -222,6 +327,14 @@ bit = 1
 device_class = "problem"
 
 [[register]]
+key = "rotor_alarm"
+name = "Rotor alarm"
+register = 801
+bit = 3
+models = ["VR 400", "VR 400 DE", "VR 700", "VR 700 DK", "VSR 150", "VSR 300", "VSR 300 DE", "VSR 500", "VTR 150 K", "VTR 200 B", "VTR 300", "VTR 500"]
+device_class = "problem"
+
+[[register]]
 key = "frost_alarm"
 name = "Frost alarm"
 register = 801
@@ -240,6 +353,13 @@ key = "sensor_alarm"
 name = "Temperature sensor alarm"
 register = 801
 bit = 6
+device_class = "problem"
+
+[[register]]
+key = "emergency_thermostat_alarm"
+name = "Emergency thermostat alarm"
+register = 801
+bit = 7
 device_class = "problem"
 
 [[register]]

@@ -982,3 +982,159 @@ async fn zigbee2mqtt_wasm_reads_the_device_list() {
     assert_eq!(wasm.manifest().id, "zigbee2mqtt");
     zigbee2mqtt_scenario(Arc::new(wasm)).await;
 }
+
+// Removing entities ----------------------------------------------------------------------------
+
+/// Removes `old` at start, an entity it never added in this run.
+#[derive(Default)]
+struct Tidy;
+
+impl Plugin for Tidy {
+    fn manifest() -> Manifest {
+        Manifest::new("tidy", "Tidy", "1").domains(&["sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Start { .. } = event {
+            ctx.remove_entity("old");
+            ctx.add_entity(entity::sensor("new", "Thing"));
+            ctx.set_number("new", Some(1.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_can_remove_an_entry_an_earlier_run_left() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    // An earlier version made `old` with the name the new entity wants.
+    let old = enbygg_core::registry::NewEntry {
+        platform: "tidy".into(),
+        unique_id: "tidy-a:old".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", old, "thing", |_| false)
+        .unwrap();
+    start(
+        &hass,
+        spec("tidy-a", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id == "tidy-a:old")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_entry_the_user_changed_is_kept_when_the_plugin_removes_it() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    // An earlier version made `old`, and the user put it in a room.
+    let old = enbygg_core::registry::NewEntry {
+        platform: "tidy".into(),
+        unique_id: "tidy-a:old".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    let (id, _) = hass
+        .entities()
+        .get_or_create("sensor", old, "old_thing", |_| false)
+        .unwrap();
+    let patch = enbygg_core::registry::EntityPatch {
+        area_id: Some(Some("kitchen".into())),
+        ..Default::default()
+    };
+    hass.entities().update(id.as_str(), patch).unwrap();
+    start(
+        &hass,
+        spec("tidy-a", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    // The plugin asked for it to go, but the user's change isn't thrown away.
+    let kept = hass.entities().get(id.as_str()).unwrap();
+    assert_eq!(kept.area_id.as_deref(), Some("kitchen"));
+}
+
+static LEAVER_COMMANDS: AtomicU32 = AtomicU32::new(0);
+
+/// A socket that, when switched, leaves and comes back as a door sensor with the same key: a
+/// device re-paired as another kind.
+#[derive(Default)]
+struct Leaver;
+
+impl Plugin for Leaver {
+    fn manifest() -> Manifest {
+        Manifest::new("leaver", "Leaver", "1").domains(&["switch", "binary_sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        match event {
+            Event::Start { .. } => {
+                ctx.add_entity(entity::switch("s", "Socket"));
+                ctx.set_on("s", Some(false));
+            }
+            Event::Command { entity, .. } if entity == "s" => {
+                LEAVER_COMMANDS.fetch_add(1, Ordering::SeqCst);
+                ctx.remove_entity("s");
+                ctx.add_entity(entity::binary_sensor("s", "Socket", None));
+                ctx.set_on("s", Some(true));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kept_entity_takes_no_commands_can_be_deleted_and_its_key_can_come_back() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    start(
+        &hass,
+        spec("leaver-a", native::<Leaver>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "switch.socket", "off").await;
+    let patch = enbygg_core::registry::EntityPatch {
+        area_id: Some(Some("kitchen".into())),
+        ..Default::default()
+    };
+    hass.entities().update("switch.socket", patch).unwrap();
+    let turn_on = || {
+        let mut data = serde_json::Map::new();
+        data.insert("entity_id".into(), json!("switch.socket"));
+        hass.call_service("switch", "turn_on", data, Context::new(None), false)
+    };
+    let _ = turn_on().await;
+    // The same key, as another kind, is a new entity.
+    until(&hass, "binary_sensor.socket", "on").await;
+    let s = hass.states().get("switch.socket").unwrap();
+    assert_eq!(s.state, "unavailable");
+    assert_eq!(s.attributes["restored"], true);
+    assert_eq!(
+        hass.entities()
+            .get("switch.socket")
+            .unwrap()
+            .area_id
+            .as_deref(),
+        Some("kitchen")
+    );
+    // It takes no more commands …
+    let _ = turn_on().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(LEAVER_COMMANDS.load(Ordering::SeqCst), 1);
+    // … and the user can delete it.
+    assert!(hass.remove_entity("switch.socket").is_ok());
+    assert!(hass.entities().get("switch.socket").is_none());
+}

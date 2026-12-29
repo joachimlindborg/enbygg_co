@@ -24,7 +24,7 @@ use enbygg_core::domains::sensor::{
     self, BinarySensorHandle, SensorHandle, SensorSpec, SensorValue, StateClass,
 };
 use enbygg_core::domains::switch::{self, Switch, SwitchHandle};
-use enbygg_core::entity::EntityInfo;
+use enbygg_core::entity::{EntityHandle, EntityInfo};
 use enbygg_core::registry::EntityCategory;
 use enbygg_core::{DeviceInfo, Hass, ServiceError, async_trait};
 use enbygg_modbus::profile::{self, RegisterDef, Resolved, Shape};
@@ -234,13 +234,28 @@ enum Ent {
 /// A device and its entities.
 pub(crate) struct BusDevice {
     pub cfg: ModbusDevice,
+    dev: usize,
+    device: DeviceInfo,
+    shared: Weak<Mutex<Inner>>,
     entities: BTreeMap<String, Ent>,
-    /// Register key → entity id, for the node's program.
+    /// Register key → entity id, for the node's program. A register only some models have is
+    /// in it once the model is known, or from the start when an earlier run made its entity,
+    /// so the message the node keeps doesn't change at each start.
     pub entity_ids: BTreeMap<String, String>,
-    model_said: bool,
+    /// The model in use: the first named reading, or a new one two readings in a row agreed
+    /// on.
+    model: Option<String>,
+    /// Two readings in a row agreed on `model`. Until then other models' entries are only
+    /// set aside, not deleted, so a wrong first reading loses nothing.
+    model_sure: bool,
+    /// The last model reading, waiting for a second one to agree.
+    model_seen: Option<String>,
+    /// A model value the profile doesn't name was logged.
+    model_odd: bool,
 }
 
-/// Make every device's entities, unavailable until values come.
+/// Make every device's entities, unavailable until values come. Registers that only some
+/// models have wait for the device to say what it is.
 pub(crate) fn add_entities(
     hass: &Hass,
     shared: &Weak<Mutex<Inner>>,
@@ -262,114 +277,358 @@ pub(crate) fn add_entities(
         if let Some(r) = &cfg.room {
             device = device.suggested_area(r);
         }
-        let mut entities = BTreeMap::new();
-        let mut entity_ids = BTreeMap::new();
-        for def in &cfg.registers.registers {
-            let mut info = EntityInfo::new(
-                crate::PLATFORM,
-                &format!("{}:{}:{}", cfg.node.to_lowercase(), cfg.key, def.key),
-            )
-            .name(&format!("{} {}", cfg.name, lower_first(&def.name)))
-            .device(device.clone());
-            if let Some(i) = &def.icon {
-                info = info.icon(i);
+        // Read before any entity registers the device with the profile's model.
+        let last = last_model(hass, &cfg, &device);
+        if let Some(m) = &last {
+            device = device.model(m);
+        }
+        let mut d = BusDevice {
+            cfg,
+            dev,
+            device,
+            shared: shared.clone(),
+            entities: BTreeMap::new(),
+            entity_ids: BTreeMap::new(),
+            model: None,
+            model_seen: None,
+            model_sure: false,
+            model_odd: false,
+        };
+        let defs: Vec<RegisterDef> = d
+            .cfg
+            .registers
+            .registers
+            .iter()
+            .filter(|r| r.models.is_empty())
+            .cloned()
+            .collect();
+        for def in &defs {
+            if let Some(id) = d.add(hass, def) {
+                d.entity_ids.insert(def.key.clone(), id);
             }
-            if def.diagnostic {
-                info = info.category(EntityCategory::Diagnostic);
-            }
-            let target = || {
-                Arc::new(Target {
-                    dev,
-                    key: def.key.clone(),
-                    shared: shared.clone(),
-                })
-            };
-            let made = match def.shape() {
-                Shape::Number | Shape::Text => {
-                    if let Some(c) = &def.device_class {
-                        info = info.device_class(c);
-                    }
-                    let spec = if def.shape() == Shape::Number {
-                        SensorSpec {
-                            unit_of_measurement: def.unit.clone(),
-                            state_class: Some(match def.state_class.as_deref() {
-                                Some("total") => StateClass::Total,
-                                Some("total_increasing") => StateClass::TotalIncreasing,
-                                _ => StateClass::Measurement,
-                            }),
-                            precision: def.precision.map(usize::from),
-                        }
-                    } else {
-                        SensorSpec::default()
-                    };
-                    sensor::add(hass, info, spec)
-                        .map(Ent::Sensor)
-                        .map_err(|e| e.to_string())
-                }
-                Shape::Binary => {
-                    if let Some(c) = &def.device_class {
-                        info = info.device_class(c);
-                    }
-                    sensor::add_binary(hass, info)
-                        .map(Ent::Binary)
-                        .map_err(|e| e.to_string())
-                }
-                Shape::Select => {
-                    let options = def.options().into_iter().map(|(_, o)| o).collect();
-                    let mut handle = None;
-                    match select::add(hass, info, options, |h| {
-                        handle = Some(h);
-                        target()
-                    }) {
-                        Ok(_) => handle
-                            .map(Ent::Select)
-                            .ok_or_else(|| "no handle".to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
-                Shape::Switch => {
-                    let mut handle = None;
-                    match switch::add(hass, info, |h| {
-                        handle = Some(h);
-                        target()
-                    }) {
-                        Ok(_) => handle
-                            .map(Ent::Switch)
-                            .ok_or_else(|| "no handle".to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
-            };
-            match made {
-                Ok(e) => {
-                    let h = match &e {
-                        Ent::Sensor(h) => h.entity(),
-                        Ent::Binary(h) => h.entity(),
-                        Ent::Select(h) => h.entity(),
-                        Ent::Switch(h) => h.entity(),
-                    };
-                    h.set_unavailable();
-                    entity_ids.insert(def.key.clone(), h.entity_id().to_string());
-                    entities.insert(def.key.clone(), e);
-                }
-                Err(e) => tracing::warn!("plc nodes: {}: cannot make {}: {e}", cfg.name, def.key),
+        }
+        // Registers only some models have: an entry an earlier run made says this unit has it,
+        // if it fits the model the last run found (stored on the device). Entries the user
+        // changed are kept for every model, so without that they'd say nothing.
+        for def in d
+            .cfg
+            .registers
+            .registers
+            .iter()
+            .filter(|r| !r.models.is_empty() && last.as_deref().is_none_or(|m| r.fits(Some(m))))
+        {
+            let uid = d.unique_id(def);
+            if let Some(e) = hass
+                .entities()
+                .filter(|e| e.platform == crate::PLATFORM && e.unique_id == uid)
+                .first()
+            {
+                d.entity_ids
+                    .insert(def.key.clone(), e.entity_id.as_str().to_string());
             }
         }
         tracing::info!(
             "plc nodes: {} on {}'s RS-485 bus: {} entities, read every {} s",
-            cfg.name,
-            cfg.node,
-            entities.len(),
-            cfg.poll_ms / 1_000
+            d.cfg.name,
+            d.cfg.node,
+            d.entities.len(),
+            d.cfg.poll_ms / 1_000
         );
-        out.push(BusDevice {
-            cfg,
-            entities,
-            entity_ids,
-            model_said: false,
-        });
+        out.push(d);
     }
     out
+}
+
+impl BusDevice {
+    fn unique_id(&self, def: &RegisterDef) -> String {
+        format!(
+            "{}:{}:{}",
+            self.cfg.node.to_lowercase(),
+            self.cfg.key,
+            def.key
+        )
+    }
+
+    /// Make the entity of one register, unavailable until a value comes; its entity id.
+    fn add(&mut self, hass: &Hass, def: &RegisterDef) -> Option<String> {
+        let (dev, cfg) = (self.dev, &self.cfg);
+        let mut info = EntityInfo::new(crate::PLATFORM, &self.unique_id(def))
+            .name(&format!("{} {}", cfg.name, lower_first(&def.name)))
+            .device(self.device.clone());
+        if let Some(i) = &def.icon {
+            info = info.icon(i);
+        }
+        if def.diagnostic {
+            info = info.category(EntityCategory::Diagnostic);
+        }
+        let target = || {
+            Arc::new(Target {
+                dev,
+                key: def.key.clone(),
+                shared: self.shared.clone(),
+            })
+        };
+        let made = match def.shape() {
+            Shape::Number | Shape::Text => {
+                if let Some(c) = &def.device_class {
+                    info = info.device_class(c);
+                }
+                let spec = if def.shape() == Shape::Number {
+                    SensorSpec {
+                        unit_of_measurement: def.unit.clone(),
+                        state_class: Some(match def.state_class.as_deref() {
+                            Some("total") => StateClass::Total,
+                            Some("total_increasing") => StateClass::TotalIncreasing,
+                            _ => StateClass::Measurement,
+                        }),
+                        precision: def.precision.map(usize::from),
+                    }
+                } else {
+                    SensorSpec::default()
+                };
+                sensor::add(hass, info, spec)
+                    .map(Ent::Sensor)
+                    .map_err(|e| e.to_string())
+            }
+            Shape::Binary => {
+                if let Some(c) = &def.device_class {
+                    info = info.device_class(c);
+                }
+                sensor::add_binary(hass, info)
+                    .map(Ent::Binary)
+                    .map_err(|e| e.to_string())
+            }
+            Shape::Select => {
+                let options = def.options().into_iter().map(|(_, o)| o).collect();
+                let mut handle = None;
+                match select::add(hass, info, options, |h| {
+                    handle = Some(h);
+                    target()
+                }) {
+                    Ok(_) => handle
+                        .map(Ent::Select)
+                        .ok_or_else(|| "no handle".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Shape::Switch => {
+                let mut handle = None;
+                match switch::add(hass, info, |h| {
+                    handle = Some(h);
+                    target()
+                }) {
+                    Ok(_) => handle
+                        .map(Ent::Switch)
+                        .ok_or_else(|| "no handle".to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        match made {
+            Ok(e) => {
+                let h = match &e {
+                    Ent::Sensor(h) => h.entity(),
+                    Ent::Binary(h) => h.entity(),
+                    Ent::Select(h) => h.entity(),
+                    Ent::Switch(h) => h.entity(),
+                };
+                h.set_unavailable();
+                let id = h.entity_id().to_string();
+                self.entities.insert(def.key.clone(), e);
+                Some(id)
+            }
+            Err(e) => {
+                tracing::warn!("plc nodes: {}: cannot make {}: {e}", cfg.name, def.key);
+                None
+            }
+        }
+    }
+
+    /// The device said what model it is: make the entities only it has, and drop old ones of
+    /// registers it doesn't have (from before profiles said which models have them).
+    /// One reading of the model register. The first named reading is used at once: a node
+    /// sends its values (with the model) only when one changes, so a second can be long in
+    /// coming. Other models' entries are deleted only once two readings in a row agree, and
+    /// a model that two readings agreed on changes only when two agree on another. A value the
+    /// profile doesn't name changes nothing. Returns whether the entity ids the node's program
+    /// uses changed, so its `bus` message is sent again.
+    fn model_reading(&mut self, hass: &Hass, raw: &str) -> bool {
+        let named = self
+            .cfg
+            .registers
+            .identify
+            .as_ref()
+            .and_then(|i| i.values.get(raw).cloned());
+        let Some(named) = named else {
+            if !self.model_odd {
+                self.model_odd = true;
+                tracing::warn!(
+                    "plc nodes: {} on {} says model {raw}, which its profile doesn't name: \
+                     registers only some models have stay out",
+                    self.cfg.name,
+                    self.cfg.node
+                );
+            }
+            self.model_seen = None;
+            return false;
+        };
+        let agreed = self.model_seen.as_deref() == Some(named.as_str());
+        self.model_seen = Some(named.clone());
+        if self.model.as_deref() == Some(named.as_str()) {
+            if agreed && !self.model_sure {
+                self.model_sure = true;
+                self.model_confirmed(hass, &named);
+                return self.model_known(hass, &named, true);
+            }
+            return false;
+        }
+        if self.model_sure && !agreed {
+            return false;
+        }
+        tracing::info!(
+            "plc nodes: {} answers on {}: {named}",
+            self.cfg.name,
+            self.cfg.node
+        );
+        self.model = Some(named.clone());
+        self.model_sure = agreed;
+        if agreed {
+            self.model_confirmed(hass, &named);
+        }
+        self.model_known(hass, &named, agreed)
+    }
+
+    /// Two readings agreed: the device page shows the model, and the next start knows it (see
+    /// `add_entities`).
+    fn model_confirmed(&mut self, hass: &Hass, model: &str) {
+        self.device = std::mem::take(&mut self.device).model(model);
+        hass.register_device(&self.device);
+    }
+
+    /// The model is known: set other models' entities aside, add this model's, and point the
+    /// node's program at them. Once the model is `sure`, other models' entries are deleted,
+    /// apart from those the user changed. Returns whether the program's entity ids changed.
+    fn model_known(&mut self, hass: &Hass, model: &str, sure: bool) -> bool {
+        let model = Some(model);
+        let before = self.entity_ids.clone();
+        let defs: Vec<RegisterDef> = self
+            .cfg
+            .registers
+            .registers
+            .iter()
+            .filter(|r| !r.models.is_empty())
+            .cloned()
+            .collect();
+        // Removed first, so an entity of this model can take the id another one had.
+        for def in defs.iter().filter(|d| !d.fits(model)) {
+            self.entity_ids.remove(&def.key);
+            // A model read earlier (a wrong reading, now corrected) may have added it.
+            if let Some(ent) = self.entities.remove(&def.key) {
+                let id = handle(&ent).entity_id().to_string();
+                let changed = hass.entities().get(&id).is_some_and(|e| e.customised());
+                if sure && !changed {
+                    drop_entity(hass, &ent);
+                } else {
+                    // Out of its domain, so it takes no commands, and deletable by the user.
+                    // Its entry stays: the user changed it, or the model may yet read
+                    // otherwise.
+                    leave_domain(hass, &ent);
+                    hass.release_entity(&id);
+                    if changed {
+                        kept_log(&id);
+                    }
+                }
+                continue;
+            }
+            // Entries an earlier run (or an unconfirmed reading) left: deleted once sure.
+            if !sure {
+                continue;
+            }
+            let uid = self.unique_id(def);
+            for e in hass
+                .entities()
+                .filter(|e| e.platform == crate::PLATFORM && e.unique_id == uid)
+            {
+                if e.customised() {
+                    kept_log(e.entity_id.as_str());
+                } else if hass.remove_entity(e.entity_id.as_str()).is_ok() {
+                    tracing::info!(
+                        "plc nodes: removed {}: {} doesn't have it",
+                        e.entity_id,
+                        self.cfg.name
+                    );
+                }
+            }
+        }
+        for def in defs.iter().filter(|d| d.fits(model)) {
+            // An entry kept from before takes the same entity id again.
+            if !self.entities.contains_key(&def.key) {
+                self.add(hass, def);
+            }
+            if let Some(ent) = self.entities.get(&def.key) {
+                let id = handle(ent).entity_id().to_string();
+                self.entity_ids.insert(def.key.clone(), id);
+            }
+        }
+        self.entity_ids != before
+    }
+}
+
+/// The model an earlier run confirmed for this device, which it wrote on the device's registry
+/// entry; `None` when it isn't one the profile names.
+fn last_model(hass: &Hass, cfg: &ModbusDevice, device: &DeviceInfo) -> Option<String> {
+    let identify = cfg.registers.identify.as_ref()?;
+    let id = device.identifiers.first()?;
+    let model = hass
+        .devices()
+        .list()
+        .into_iter()
+        .find(|x| x.identifiers.contains(id))?
+        .model?;
+    identify
+        .values
+        .values()
+        .any(|v| *v == model)
+        .then_some(model)
+}
+
+fn handle(ent: &Ent) -> &EntityHandle {
+    match ent {
+        Ent::Sensor(h) => h.entity(),
+        Ent::Binary(h) => h.entity(),
+        Ent::Select(h) => h.entity(),
+        Ent::Switch(h) => h.entity(),
+    }
+}
+
+fn kept_log(id: &str) {
+    tracing::info!(
+        "plc nodes: {id} is no longer used, but you changed it, so it stays (unavailable) until \
+         you delete it"
+    );
+}
+
+/// Remove an entity this run made: its state, its registry entry, and its domain's copy.
+/// Take the entity out of its domain, so service calls no longer reach it.
+fn leave_domain(hass: &Hass, ent: &Ent) {
+    let id = handle(ent).entity_id().to_string();
+    match ent {
+        Ent::Select(_) => {
+            select::remove(hass, &id);
+        }
+        Ent::Switch(_) => {
+            switch::remove(hass, &id);
+        }
+        Ent::Sensor(_) | Ent::Binary(_) => {}
+    }
+}
+
+fn drop_entity(hass: &Hass, ent: &Ent) {
+    let entity = handle(ent);
+    let id = entity.entity_id().to_string();
+    leave_domain(hass, ent);
+    entity.remove();
+    tracing::info!("plc nodes: removed {id}");
 }
 
 /// Whether device `d` is on the node with this id and hello.
@@ -391,7 +650,7 @@ pub(crate) fn bus_message(devices: &[&BusDevice]) -> Json {
             "key": d.cfg.key,
             "unit": d.cfg.unit,
             "poll_ms": d.cfg.poll_ms,
-            "registers": d.cfg.registers,
+            "registers": d.cfg.registers.for_node(),
             "entities": d.entity_ids,
         })).collect::<Vec<_>>(),
     });
@@ -400,29 +659,21 @@ pub(crate) fn bus_message(devices: &[&BusDevice]) -> Json {
     msg
 }
 
-/// The node's `values`: states for the entities.
-pub(crate) fn apply_values(devices: &mut [BusDevice], id: &str, hello: &Json, values: &Json) {
+/// The node's `values`: states for the entities. Returns whether the node's `bus` message
+/// changed (the model became known), so it is sent again.
+pub(crate) fn apply_values(
+    hass: &Hass,
+    devices: &mut [BusDevice],
+    id: &str,
+    hello: &Json,
+    values: &Json,
+) -> bool {
+    let mut bus_changed = false;
     for d in devices.iter_mut().filter(|d| on_node(d, id, hello)) {
         let v = &values["devices"][d.cfg.key.as_str()];
         let online = v["online"] == true;
-        if online
-            && !d.model_said
-            && let Some(model) = v["values"][MODEL_KEY].as_f64()
-        {
-            d.model_said = true;
-            let raw = (model as i64).to_string();
-            let named = d
-                .cfg
-                .registers
-                .identify
-                .as_ref()
-                .and_then(|i| i.values.get(&raw).cloned())
-                .unwrap_or_else(|| format!("model {raw}"));
-            tracing::info!(
-                "plc nodes: {} answers on {}: {named}",
-                d.cfg.name,
-                d.cfg.node
-            );
+        if online && let Some(model) = v["values"][MODEL_KEY].as_f64() {
+            bus_changed |= d.model_reading(hass, &(model as i64).to_string());
         }
         for def in &d.cfg.registers.registers {
             let Some(e) = d.entities.get(&def.key) else {
@@ -455,6 +706,7 @@ pub(crate) fn apply_values(devices: &mut [BusDevice], id: &str, hello: &Json, va
             }
         }
     }
+    bus_changed
 }
 
 /// A select or switch of a bus device: its commands become `bus_write`s to the node.
