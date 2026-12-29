@@ -23,8 +23,11 @@ use crate::{Config, plugin_instances};
 
 /// How often the file is looked at.
 const POLL: Duration = Duration::from_secs(2);
-/// A change is read this long after it was first seen, so an editor has finished writing.
+/// A change is read once the file has looked the same for this long, so an editor (or a copy
+/// over the network) has finished writing.
 const SETTLE: Duration = Duration::from_millis(300);
+/// At most this many settle waits for a file that keeps changing.
+const SETTLE_TRIES: u32 = 20;
 
 struct Plugin {
     fingerprint: String,
@@ -170,11 +173,18 @@ impl Live {
                 };
                 if asked.is_none() {
                     // The file, and the `.wasm` files it names: a rebuilt plugin counts too.
-                    let now = live.stamps(&path);
+                    let mut now = live.stamps(&path);
                     if now == seen {
                         continue;
                     }
-                    tokio::time::sleep(SETTLE).await;
+                    for _ in 0..SETTLE_TRIES {
+                        tokio::time::sleep(SETTLE).await;
+                        let again = live.stamps(&path);
+                        if again == now {
+                            break;
+                        }
+                        now = again;
+                    }
                 }
                 // Taken before the file is read, so a save made while this one is applied is
                 // seen as new next time round.
@@ -237,6 +247,11 @@ impl Live {
 
     /// Everything that could be wrong, before anything changes.
     fn check(&self, text: String) -> Result<Plan, String> {
+        // An empty file is valid TOML, but here it is a save caught half way (or a mistake):
+        // applying it would stop every plugin.
+        if text.trim().is_empty() {
+            return Err("the file is empty".into());
+        }
         let config: Config = toml::from_str(&text).map_err(|e| parse_error(&e, &text))?;
         let (plugins, errors) = plugin_instances(&config, &self.config_dir);
         if !errors.is_empty() {
@@ -417,10 +432,32 @@ pub(crate) fn parse_error(e: &toml::de::Error, text: &str) -> String {
             let before = text.get(..span.start).unwrap_or(text);
             let line = before.matches('\n').count() + 1;
             let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
-            format!("line {line}, column {column}: {}", e.message().trim())
+            format!("line {line}, column {column}: {}", safe_message(e))
         }
-        None => e.message().trim().to_string(),
+        None => safe_message(e),
     }
+}
+
+/// The parser's message without the value it quotes for a wrong type or value: that value
+/// can be a password written without quotes (`invalid type: integer `48151623``).
+fn safe_message(e: &toml::de::Error) -> String {
+    let m = e.message().trim();
+    if !(m.starts_with("invalid type") || m.starts_with("invalid value")) {
+        return m.to_string();
+    }
+    let mut out = String::new();
+    let mut quoted = false;
+    for c in m.chars() {
+        if c == '`' {
+            if !quoted {
+                out.push_str("(value not shown)");
+            }
+            quoted = !quoted;
+        } else if !quoted {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
@@ -550,6 +587,23 @@ port = 2
             .unwrap_err();
         assert!(!e.contains("hunter2"), "{e}");
         assert!(e.starts_with("line 19,"), "{e}");
+        // A number where text is wanted: the parser quotes the value, which isn't shown.
+        let e = live
+            .change(format!("[mqtt.users]\nzigbee2mqtt = 48151623\n{BASE}"))
+            .await
+            .unwrap_err();
+        assert!(!e.contains("48151623"), "{e}");
+        assert!(e.contains("invalid type"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let hass = Hass::new(enbygg_core::CoreConfig::default());
+        let config: Config = toml::from_str(BASE).unwrap();
+        let mut live = Live::new(&hass, dir.path(), config, Some(BASE.into()), None);
+        let e = live.change("\n  \n".into()).await.unwrap_err();
+        assert!(e.contains("empty"), "{e}");
     }
 
     #[cfg(feature = "modbus")]

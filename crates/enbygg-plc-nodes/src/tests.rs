@@ -508,15 +508,16 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_outdoor_air_temperature").as_deref(),
         Some("-3.5")
     );
-    // The unit said it is a VTC 700: its defrosting entity comes, the VR/VTR one goes.
+    // The unit said it is a VTC 700: its defrosting entity comes. The VR/VTR one is set aside
+    // until a second reading agrees (below).
     until("the VTC's defrosting", || {
         state(&hass, "sensor.ventilation_defrosting").filter(|s| s == "Not defrosting")
     })
     .await;
     assert!(
         hass.entities()
-            .filter(|e| e.unique_id.ends_with(":defrost_state_vr"))
-            .is_empty()
+            .get("sensor.ventilation_defrosting_vr")
+            .is_some()
     );
     assert_eq!(
         state(&hass, "select.ventilation_fan_level").as_deref(),
@@ -551,6 +552,12 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_supply_air_temperature").filter(|s| s == "20.1")
     })
     .await;
+    // Those values said VTC 700 again: now the leftover VR/VTR entry goes.
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id.ends_with(":defrost_state_vr"))
+            .is_empty()
+    );
 
     // A register scan reads the range through the node, skipping what the unit refuses.
     let scan = |first: u16, last: u16| {
@@ -884,11 +891,39 @@ async fn a_model_the_profile_doesnt_name_removes_nothing_and_a_wrong_one_is_put_
     let values = |devs: &mut Vec<_>, raw: i64| {
         crate::modbus::apply_values(&hass, devs, "stamplc", &hello, &model(raw))
     };
-    // A VTC 700: its defrosting, no rotor, and the node's program is told about it.
+    // An earlier run left a VR entry. A first reading of 0 (a VR 400, wrong: the unit answers
+    // 0 at boot) adds the VR's entities but deletes nothing.
+    let leftover = enbygg_core::registry::NewEntry {
+        platform: crate::PLATFORM.into(),
+        unique_id: "stamplc:ventilation:defrost_state_vr".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    hass.entities()
+        .get_or_create("sensor", leftover, "old_vr_defrost", |_| false)
+        .unwrap();
+    assert!(values(&mut devs, 0));
+    assert_eq!(ids(&hass, "rotor_state"), 1);
+    // Then 5, a VTC 700, used at once: its defrosting comes and the program is told. The VR's
+    // entities are set aside (unavailable), not deleted, until a second reading agrees.
     assert!(values(&mut devs, 5));
     assert_eq!(ids(&hass, "defrost_state"), 1);
-    assert_eq!(ids(&hass, "rotor_state"), 0);
+    assert_eq!(ids(&hass, "rotor_state"), 1);
     assert!(devs[0].entity_ids.contains_key("defrost_state"));
+    assert!(!devs[0].entity_ids.contains_key("rotor_state"));
+    let rotor = hass
+        .entities()
+        .filter(|e| e.unique_id.ends_with(":rotor_state"))[0]
+        .entity_id
+        .to_string();
+    assert_eq!(state(&hass, &rotor).as_deref(), Some("unavailable"));
+    // 5 again: sure now, so other models' entries go, the earlier run's too.
+    assert!(!values(&mut devs, 5));
+    assert_eq!(ids(&hass, "rotor_state"), 0);
+    assert_eq!(ids(&hass, "defrost_state_vr"), 0);
     // A value the profile doesn't name (a bad reading, or an unknown firmware): nothing goes.
     assert!(!values(&mut devs, 99));
     assert_eq!(ids(&hass, "defrost_state"), 1);
@@ -924,6 +959,11 @@ async fn a_model_the_profile_doesnt_name_removes_nothing_and_a_wrong_one_is_put_
         hass.entities().get(&vr).and_then(|e| e.name),
         Some("VR defrost".into())
     );
+    // The device page shows the model two readings agreed on.
+    let device = hass.devices().list();
+    assert_eq!(device[0].model.as_deref(), Some("VTC 700"));
+    // The user can delete the kept entity, though its integration still runs.
+    assert!(hass.remove_entity(&vr).is_ok());
 }
 
 #[tokio::test]
@@ -946,7 +986,30 @@ async fn a_unit_that_answered_before_gives_its_models_entities_to_the_program_at
     assert!(crate::modbus::apply_values(
         &hass, &mut devs, "stamplc", &hello, &vtc
     ));
+    assert!(!crate::modbus::apply_values(
+        &hass, &mut devs, "stamplc", &hello, &vtc
+    ));
     let first = devs[0].entity_ids.clone();
+    // An entry of another model the user changed (kept from a wrong reading once) doesn't go
+    // into the next start's message: the device remembers it is a VTC 700.
+    let kept = enbygg_core::registry::NewEntry {
+        platform: crate::PLATFORM.into(),
+        unique_id: "stamplc:ventilation:defrost_state_vr".into(),
+        original_name: None,
+        original_icon: None,
+        device_class: None,
+        entity_category: None,
+        device_id: None,
+    };
+    let (kept, _) = hass
+        .entities()
+        .get_or_create("sensor", kept, "vr_defrost", |_| false)
+        .unwrap();
+    let patch = enbygg_core::registry::EntityPatch {
+        name: Some(Some("VR defrost".into())),
+        ..Default::default()
+    };
+    hass.entities().update(kept.as_str(), patch).unwrap();
     // The next start: the entry an earlier run made is in the node's message from the start,
     // so the message the node keeps doesn't change when the model is read again.
     drop(devs);

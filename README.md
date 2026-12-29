@@ -356,9 +356,11 @@ alarms. The plugin reads the model register first ("the device says it is a VTC 
 only some models have says so (`models = ["VTC 300", "VTC 700"]`, names from the profile's
 `identify`), and becomes an entity only on those: a VTC and a VR each get the defrosting entity
 that works on them, not one that never changes. The model counts once it reads the same twice in
-a row, so a unit that answers zeros for a moment at start isn't taken for a VR 400. Entities of
+a row, a few seconds apart, so a unit that answers zeros for a moment at start isn't taken for a
+VR 400. On a PLC node the first reading is used at once (a node reports only when a value
+changes), but other models' entities are deleted only once two readings agree. Entities of
 another model are removed, except ones you renamed or put in a room: those stay, unavailable,
-until you delete them. Only the fan level is writable, and the profile
+take no commands, and you can delete them. Only the fan level is writable, and the profile
 never writes the register that saves settings to the unit's EEPROM.
 
 No profile yet? List registers in the config, with the same fields:
