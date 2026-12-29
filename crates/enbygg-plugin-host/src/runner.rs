@@ -733,22 +733,7 @@ impl Runner {
             return;
         };
         let id = ent.entity().entity_id().to_string();
-        if self
-            .hass
-            .entities()
-            .get(&id)
-            .is_some_and(|e| e.customised())
-        {
-            // The user's renames and rooms aren't thrown away: the entity stays, unavailable.
-            ent.entity().set_unavailable();
-            tracing::info!(
-                "{}: {id} is no longer used, but you changed it, so it stays (unavailable) \
-                 until you delete it",
-                self.instance
-            );
-            self.entities.insert(key.to_string(), ent);
-            return;
-        }
+        // Out of its domain first, so service calls no longer reach the plugin for it.
         match &ent {
             Ent::Light(_) => {
                 light::remove(&self.hass, &id);
@@ -763,6 +748,22 @@ impl Runner {
                 notify::remove(&self.hass, &id);
             }
             Ent::Binary(_) | Ent::Sensor(_) => {}
+        }
+        if self
+            .hass
+            .entities()
+            .get(&id)
+            .is_some_and(|e| e.customised())
+        {
+            // The user's renames and rooms aren't thrown away: the entry stays, unavailable,
+            // until they delete it. Adding the key again later takes it over afresh.
+            self.hass.release_entity(&id);
+            tracing::info!(
+                "{}: {id} is no longer used, but you changed it, so it stays (unavailable) \
+                 until you delete it",
+                self.instance
+            );
+            return;
         }
         ent.entity().remove();
         tracing::info!("{}: removed {id}", self.instance);

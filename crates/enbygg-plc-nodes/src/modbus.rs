@@ -242,12 +242,14 @@ pub(crate) struct BusDevice {
     /// in it once the model is known, or from the start when an earlier run made its entity,
     /// so the message the node keeps doesn't change at each start.
     pub entity_ids: BTreeMap<String, String>,
-    /// The model: the first named reading, or a new one two readings in a row agreed on.
+    /// The model in use: the first named reading, or a new one two readings in a row agreed
+    /// on.
     model: Option<String>,
+    /// Two readings in a row agreed on `model`. Until then other models' entries are only
+    /// set aside, not deleted, so a wrong first reading loses nothing.
+    model_sure: bool,
     /// The last model reading, waiting for a second one to agree.
     model_seen: Option<String>,
-    /// Entities of another model that the user changed: kept, unavailable, for them to delete.
-    kept: BTreeMap<String, Ent>,
     /// A model value the profile doesn't name was logged.
     model_odd: bool,
 }
@@ -275,6 +277,11 @@ pub(crate) fn add_entities(
         if let Some(r) = &cfg.room {
             device = device.suggested_area(r);
         }
+        // Read before any entity registers the device with the profile's model.
+        let last = last_model(hass, &cfg, &device);
+        if let Some(m) = &last {
+            device = device.model(m);
+        }
         let mut d = BusDevice {
             cfg,
             dev,
@@ -284,7 +291,7 @@ pub(crate) fn add_entities(
             entity_ids: BTreeMap::new(),
             model: None,
             model_seen: None,
-            kept: BTreeMap::new(),
+            model_sure: false,
             model_odd: false,
         };
         let defs: Vec<RegisterDef> = d
@@ -300,13 +307,15 @@ pub(crate) fn add_entities(
                 d.entity_ids.insert(def.key.clone(), id);
             }
         }
-        // Registers only some models have: an entry an earlier run made says this unit has it.
+        // Registers only some models have: an entry an earlier run made says this unit has it,
+        // if it fits the model the last run found (stored on the device). Entries the user
+        // changed are kept for every model, so without that they'd say nothing.
         for def in d
             .cfg
             .registers
             .registers
             .iter()
-            .filter(|r| !r.models.is_empty())
+            .filter(|r| !r.models.is_empty() && last.as_deref().is_none_or(|m| r.fits(Some(m))))
         {
             let uid = d.unique_id(def);
             if let Some(e) = hass
@@ -437,10 +446,11 @@ impl BusDevice {
 
     /// The device said what model it is: make the entities only it has, and drop old ones of
     /// registers it doesn't have (from before profiles said which models have them).
-    /// A reading of the model register. Each time it names another model, that model's
-    /// registers come and other models' go, so a wrong reading is put right by the next good
-    /// one. A value the profile doesn't name changes nothing: nothing is removed for it.
-    /// One reading of the model register. Returns whether the entity ids the node's program
+    /// One reading of the model register. The first named reading is used at once: a node
+    /// sends its values (with the model) only when one changes, so a second can be long in
+    /// coming. Other models' entries are deleted only once two readings in a row agree, and
+    /// a model that two readings agreed on changes only when two agree on another. A value the
+    /// profile doesn't name changes nothing. Returns whether the entity ids the node's program
     /// uses changed, so its `bus` message is sent again.
     fn model_reading(&mut self, hass: &Hass, raw: &str) -> bool {
         let named = self
@@ -462,15 +472,17 @@ impl BusDevice {
             self.model_seen = None;
             return false;
         };
+        let agreed = self.model_seen.as_deref() == Some(named.as_str());
+        self.model_seen = Some(named.clone());
         if self.model.as_deref() == Some(named.as_str()) {
-            self.model_seen = Some(named);
+            if agreed && !self.model_sure {
+                self.model_sure = true;
+                self.model_confirmed(hass, &named);
+                return self.model_known(hass, &named, true);
+            }
             return false;
         }
-        // The first model counts at once: a node sends its values only when one changes, so a
-        // second reading can be a long time coming. A change of model counts once two readings
-        // in a row agree, so one odd value doesn't swap the entities back and forth.
-        if self.model.is_some() && self.model_seen.as_deref() != Some(named.as_str()) {
-            self.model_seen = Some(named);
+        if self.model_sure && !agreed {
             return false;
         }
         tracing::info!(
@@ -479,13 +491,24 @@ impl BusDevice {
             self.cfg.node
         );
         self.model = Some(named.clone());
-        self.model_known(hass, &named)
+        self.model_sure = agreed;
+        if agreed {
+            self.model_confirmed(hass, &named);
+        }
+        self.model_known(hass, &named, agreed)
     }
 
-    /// The model is known: remove other models' entities (leaving the ones the user changed,
-    /// unavailable), add this model's, and point the node's program at them. Returns whether
-    /// those entity ids changed.
-    fn model_known(&mut self, hass: &Hass, model: &str) -> bool {
+    /// Two readings agreed: the device page shows the model, and the next start knows it (see
+    /// `add_entities`).
+    fn model_confirmed(&mut self, hass: &Hass, model: &str) {
+        self.device = std::mem::take(&mut self.device).model(model);
+        hass.register_device(&self.device);
+    }
+
+    /// The model is known: set other models' entities aside, add this model's, and point the
+    /// node's program at them. Once the model is `sure`, other models' entries are deleted,
+    /// apart from those the user changed. Returns whether the program's entity ids changed.
+    fn model_known(&mut self, hass: &Hass, model: &str, sure: bool) -> bool {
         let model = Some(model);
         let before = self.entity_ids.clone();
         let defs: Vec<RegisterDef> = self
@@ -502,13 +525,23 @@ impl BusDevice {
             // A model read earlier (a wrong reading, now corrected) may have added it.
             if let Some(ent) = self.entities.remove(&def.key) {
                 let id = handle(&ent).entity_id().to_string();
-                if hass.entities().get(&id).is_some_and(|e| e.customised()) {
-                    handle(&ent).set_unavailable();
-                    self.kept.insert(def.key.clone(), ent);
-                    kept_log(&id);
-                } else {
+                let changed = hass.entities().get(&id).is_some_and(|e| e.customised());
+                if sure && !changed {
                     drop_entity(hass, &ent);
+                } else {
+                    // Out of its domain, so it takes no commands, and deletable by the user.
+                    // Its entry stays: the user changed it, or the model may yet read
+                    // otherwise.
+                    leave_domain(hass, &ent);
+                    hass.release_entity(&id);
+                    if changed {
+                        kept_log(&id);
+                    }
                 }
+                continue;
+            }
+            // Entries an earlier run (or an unconfirmed reading) left: deleted once sure.
+            if !sure {
                 continue;
             }
             let uid = self.unique_id(def);
@@ -528,10 +561,7 @@ impl BusDevice {
             }
         }
         for def in defs.iter().filter(|d| d.fits(model)) {
-            if let Some(ent) = self.kept.remove(&def.key) {
-                // Back to a model that has it: the kept entity is used again.
-                self.entities.insert(def.key.clone(), ent);
-            }
+            // An entry kept from before takes the same entity id again.
             if !self.entities.contains_key(&def.key) {
                 self.add(hass, def);
             }
@@ -542,6 +572,24 @@ impl BusDevice {
         }
         self.entity_ids != before
     }
+}
+
+/// The model an earlier run confirmed for this device, which it wrote on the device's registry
+/// entry; `None` when it isn't one the profile names.
+fn last_model(hass: &Hass, cfg: &ModbusDevice, device: &DeviceInfo) -> Option<String> {
+    let identify = cfg.registers.identify.as_ref()?;
+    let id = device.identifiers.first()?;
+    let model = hass
+        .devices()
+        .list()
+        .into_iter()
+        .find(|x| x.identifiers.contains(id))?
+        .model?;
+    identify
+        .values
+        .values()
+        .any(|v| *v == model)
+        .then_some(model)
 }
 
 fn handle(ent: &Ent) -> &EntityHandle {
@@ -561,9 +609,9 @@ fn kept_log(id: &str) {
 }
 
 /// Remove an entity this run made: its state, its registry entry, and its domain's copy.
-fn drop_entity(hass: &Hass, ent: &Ent) {
-    let entity = handle(ent);
-    let id = entity.entity_id().to_string();
+/// Take the entity out of its domain, so service calls no longer reach it.
+fn leave_domain(hass: &Hass, ent: &Ent) {
+    let id = handle(ent).entity_id().to_string();
     match ent {
         Ent::Select(_) => {
             select::remove(hass, &id);
@@ -573,6 +621,12 @@ fn drop_entity(hass: &Hass, ent: &Ent) {
         }
         Ent::Sensor(_) | Ent::Binary(_) => {}
     }
+}
+
+fn drop_entity(hass: &Hass, ent: &Ent) {
+    let entity = handle(ent);
+    let id = entity.entity_id().to_string();
+    leave_domain(hass, ent);
     entity.remove();
     tracing::info!("plc nodes: removed {id}");
 }
