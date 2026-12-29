@@ -635,7 +635,8 @@ impl Conn {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !self.may_call(&domain, &service) {
-            let reply = error(id, "unauthorized", "only an administrator can change rules");
+            let m = crate::admin_only_message(&domain, &service);
+            let reply = error(id, "unauthorized", &m);
             let _ = self.tasks.send(Done::Send(vec![reply]));
             return;
         }
@@ -681,10 +682,7 @@ impl Conn {
             .iter()
             .find(|s| !self.may_call(&s.domain, &s.service))
         {
-            let m = format!(
-                "only an administrator can call {}.{}: it changes rules",
-                s.domain, s.service
-            );
+            let m = crate::admin_only_message(&s.domain, &s.service);
             self.outbox.push(error(id, "unauthorized", &m));
             return;
         }
@@ -1004,6 +1002,27 @@ mod tests {
         assert_eq!(r["success"], false, "{r}");
         assert_eq!(r["error"]["code"], "unauthorized", "{r}");
         assert!(calls.lock().is_empty(), "the first step ran anyway");
+        // Changing a PLC node is refused too, through the Actions page as through call_service.
+        for service in [
+            "update_firmware",
+            "settings",
+            "deploy",
+            "command",
+            "modbus_scan",
+        ] {
+            let r = execute(
+                &mut conn,
+                &mut rx,
+                json!([{"action": format!("plc_nodes.{service}"), "data": {"node": "Relay-1CH"}}]),
+            )
+            .await;
+            assert_eq!(r["error"]["code"], "unauthorized", "{service}: {r}");
+            assert!(
+                r["error"]["message"].as_str().unwrap().contains("PLC node"),
+                "{r}"
+            );
+        }
+        assert!(calls.lock().is_empty(), "a refused step ran anyway");
         // What a non-admin may call still works.
         let r = execute(&mut conn, &mut rx, json!([{"action": "test.ping"}])).await;
         assert_eq!(r["success"], true, "{r}");
