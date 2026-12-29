@@ -37,6 +37,10 @@ struct Stick {
     seen: usize,
     /// Listening for a device to add (`Some(true)`) or remove, with the callback ID.
     pairing: Option<(bool, u8)>,
+    /// Nodes whose Manufacturer Specific Report is lost.
+    no_manufacturer: Vec<u8>,
+    /// Functions the stick ignores (no ACK, nothing).
+    deaf: Vec<u8>,
 }
 
 impl Default for Stick {
@@ -53,6 +57,8 @@ impl Default for Stick {
             funcs: Vec::new(),
             seen: 0,
             pairing: None,
+            no_manufacturer: Vec::new(),
+            deaf: Vec::new(),
         }
     }
 }
@@ -97,6 +103,9 @@ impl Stick {
             else {
                 continue;
             };
+            if self.deaf.contains(&func) {
+                continue;
+            }
             if self.can > 0 {
                 self.can -= 1;
                 out.push(frame::CAN);
@@ -182,6 +191,7 @@ impl Stick {
     /// What a node answers to a command.
     fn device(&mut self, node: u8, cmd: &[u8]) -> Vec<Vec<u8>> {
         match (node, cmd) {
+            (n, [0x72, 0x04]) if self.no_manufacturer.contains(&n) => vec![],
             (_, [0x72, 0x04]) => vec![vec![0x72, 0x05, 0x00, 0x86, 0x00, 0x03, 0x00, 0x60]],
             (4, [0x25, 0x02]) => vec![vec![0x25, 0x03, if self.plug { 0xFF } else { 0x00 }]],
             (4, [0x25, 0x01, v]) => {
@@ -778,4 +788,264 @@ fn listening_for_a_device_stops_by_itself_or_when_told() {
     pick(&mut h, "off");
     run(&mut h, &mut stick);
     assert!(stick.pairing.is_none());
+}
+
+/// Started, with node 8 (the sleeping door sensor) woken up and read.
+fn with_8_read(stick: &mut Stick) -> H {
+    let mut h = started(stick);
+    stick.awake = true;
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(8, &[0x84, 0x07]),
+    });
+    run(&mut h, stick);
+    stick.awake = false;
+    assert_eq!(h.number("8-0-battery"), Some(90.0));
+    h
+}
+
+/// The SendData frames the plugin wrote since action `from`, by command.
+fn written(h: &H, from: usize) -> Vec<Vec<u8>> {
+    h.actions[from..]
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send { conn: CONN, data } if data.len() > 6 && data[3] == 0x13 => {
+                let len = usize::from(data[5]);
+                Some(data[6..6 + len].to_vec())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_late_ack_leaves_no_retry_for_the_next_frame() {
+    let mut stick = Stick::default();
+    let mut h = started(&mut stick);
+    let from = h.actions.len();
+    stick.seen = from;
+    // Switch Set, then Get. The stick's ACK for the Set comes after the ACK time-out, so a
+    // retry is due when the Set is answered and the Get goes out.
+    h.send(Event::Command {
+        entity: "4-0-switch".into(),
+        command: Command::TurnOff { transition: None },
+    });
+    let due = h.timers[&T_ACK];
+    h.advance(due - h.now_ms);
+    assert!(h.timers.contains_key(&T_RETRY));
+    let out: Vec<u8> = h.actions[stick.seen..]
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send { conn: CONN, data } => Some(data.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    stick.seen = h.actions.len();
+    let reply = stick.answer(&out);
+    h.send(Event::Received {
+        conn: CONN,
+        data: reply,
+    });
+    assert_eq!(written(&h, from).last(), Some(&vec![0x25, 0x02]));
+    assert!(!h.timers.contains_key(&T_RETRY));
+    // Before the Get's own ACK time-out, it went out once.
+    h.advance(1_500);
+    let gets = written(&h, from)
+        .iter()
+        .filter(|c| **c == [0x25, 0x02])
+        .count();
+    assert_eq!(gets, 1);
+}
+
+#[test]
+fn a_saved_node_without_its_manufacturer_is_asked_again() {
+    let mut stick = Stick::default();
+    let h = started(&mut stick);
+    let mut stored = h.stored.clone().unwrap();
+    stored["nodes"]["4"]
+        .as_object_mut()
+        .unwrap()
+        .remove("manufacturer");
+
+    // Asked again after the restart, and its entities come.
+    let mut stick = Stick::default();
+    let mut again = H::new();
+    again.stored = Some(stored.clone());
+    again.start(json!({"serial": SERIAL}));
+    again.send(Event::Connected {
+        conn: CONN,
+        certificate: None,
+    });
+    run(&mut again, &mut stick);
+    assert!(stick.sent.contains(&(4, vec![0x72, 0x04])));
+    assert_eq!(on(&again, "4-0-switch"), Some(true));
+    let device = again.entities["4-0-switch"].device.clone().unwrap();
+    assert!(device.manufacturer.is_some(), "{device:?}");
+
+    // A node that never answers is asked twice; then its entities come without it.
+    let mut stick = Stick {
+        no_manufacturer: vec![4],
+        ..Stick::default()
+    };
+    let mut again = H::new();
+    again.stored = Some(stored);
+    again.start(json!({"serial": SERIAL}));
+    again.send(Event::Connected {
+        conn: CONN,
+        certificate: None,
+    });
+    run(&mut again, &mut stick);
+    let asked = stick
+        .sent
+        .iter()
+        .filter(|s| **s == (4, vec![0x72, 0x04]))
+        .count();
+    assert_eq!(asked, 2);
+    assert_eq!(on(&again, "4-0-switch"), Some(true));
+    assert_eq!(again.number("4-0-meter-1-2"), Some(1.093));
+}
+
+#[test]
+fn a_lifeline_that_was_not_delivered_is_set_later() {
+    let mut stick = Stick {
+        gone: vec![4],
+        ..Stick::default()
+    };
+    let mut h = started(&mut stick);
+    assert_eq!(h.stored.as_ref().unwrap()["nodes"]["4"]["lifeline"], false);
+    assert!(!h.entities.contains_key("4-0-switch"));
+    // It is back, and reports: it is asked again for what it didn't get.
+    stick.gone.clear();
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(4, &[0x25, 0x03, 0xFF]),
+    });
+    run(&mut h, &mut stick);
+    let lifelines = stick
+        .sent
+        .iter()
+        .filter(|s| **s == (4, vec![0x85, 0x01, 0x01, 0x01]))
+        .count();
+    // Once while it was gone, once now.
+    assert_eq!(lifelines, 2);
+    assert_eq!(h.stored.as_ref().unwrap()["nodes"]["4"]["lifeline"], true);
+    // Its report waited for its name; its next one makes the entity.
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(4, &[0x25, 0x03, 0xFF]),
+    });
+    assert_eq!(on(&h, "4-0-switch"), Some(true));
+}
+
+#[test]
+fn a_sleeping_device_stays_awake_for_what_its_answers_lead_to() {
+    let mut stick = Stick::default();
+    let mut h = started(&mut stick);
+    pick(&mut h, "add a device");
+    run(&mut h, &mut stick);
+    let steps = stick.press(10);
+    h.send(Event::Received {
+        conn: CONN,
+        data: steps,
+    });
+    run(&mut h, &mut stick);
+    // The Get for the sensor type it said it has went out before it was told to sleep.
+    let to_10: Vec<&Vec<u8>> = stick
+        .sent
+        .iter()
+        .filter(|(n, _)| *n == 10)
+        .map(|(_, c)| c)
+        .collect();
+    let get = to_10.iter().position(|c| **c == [0x31, 0x04, 0x01, 0x00]);
+    let sleep = to_10.iter().position(|c| **c == [0x84, 0x08]);
+    assert!(get.is_some() && get < sleep, "{to_10:x?}");
+    assert_eq!(sleep, Some(to_10.len() - 1));
+}
+
+#[test]
+fn a_sleeping_device_is_sent_back_to_sleep_when_its_node_information_never_comes() {
+    let mut stick = Stick {
+        deaf: vec![0x60],
+        ..Stick::default()
+    };
+    let mut h = started(&mut stick);
+    stick.awake = true;
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(8, &[0x84, 0x07]),
+    });
+    run(&mut h, &mut stick);
+    assert_eq!(stick.sent.last(), Some(&(8, vec![0x84, 0x08])));
+    // Asleep again: a command waits for its next wake-up instead of being sent now.
+    let before = stick.sent.len();
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(8, &[0x71, 0x05, 0, 0, 0, 0xFF, 0x07, 0x08, 0x00]),
+    });
+    run(&mut h, &mut stick);
+    assert_eq!(stick.sent.len(), before);
+}
+
+#[test]
+fn sleeping_devices_keep_their_values_when_the_stick_is_lost() {
+    let mut stick = Stick::default();
+    let mut h = with_8_read(&mut stick);
+    h.send(Event::Closed {
+        conn: CONN,
+        error: Some(NetError::new(ErrorKind::Io, "unplugged")),
+    });
+    assert_eq!(h.state("4-0-switch"), None);
+    assert_eq!(h.number("8-0-battery"), Some(90.0));
+    assert_eq!(on(&h, "8-0-binary-10"), Some(false));
+    let due = h.timers[&crate::T_RECONNECT];
+    h.advance(due - h.now_ms);
+    let mut stick = Stick {
+        seen: h.actions.len(),
+        ..Stick::default()
+    };
+    h.send(Event::Connected {
+        conn: CONN,
+        certificate: None,
+    });
+    run(&mut h, &mut stick);
+    assert_eq!(on(&h, "4-0-switch"), Some(true));
+    assert_eq!(h.number("8-0-battery"), Some(90.0));
+}
+
+#[test]
+fn an_idle_notification_adds_no_sensors_the_device_does_not_have() {
+    let mut stick = Stick::default();
+    let mut h = with_8_read(&mut stick);
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(8, &[0x71, 0x05, 0, 0, 0, 0xFF, 0x07, 0x08, 0x00]),
+    });
+    assert_eq!(on(&h, "8-0-notification-motion"), Some(true));
+    // Home Security idle, no event named: motion off, and no intrusion or tamper sensors.
+    h.send(Event::Received {
+        conn: CONN,
+        data: from_node(8, &[0x71, 0x05, 0, 0, 0, 0xFF, 0x07, 0x00, 0x00]),
+    });
+    assert_eq!(on(&h, "8-0-notification-motion"), Some(false));
+    let notifications: Vec<&String> = h
+        .entities
+        .keys()
+        .filter(|k| k.contains("notification"))
+        .collect();
+    assert_eq!(notifications, ["8-0-notification-motion"]);
+}
+
+#[test]
+fn a_stray_byte_from_the_stick_is_dropped_after_the_receive_time_out() {
+    let mut stick = Stick::default();
+    let mut h = started(&mut stick);
+    // A SOF from noise, then a real report: it waits for the noise frame's "rest".
+    let mut data = vec![0x01, 0xF0];
+    data.extend(from_node(4, &[0x25, 0x03, 0x00]));
+    h.send(Event::Received { conn: CONN, data });
+    assert_eq!(on(&h, "4-0-switch"), Some(true));
+    let due = h.timers[&crate::T_RX];
+    h.advance(due - h.now_ms);
+    assert_eq!(on(&h, "4-0-switch"), Some(false));
 }

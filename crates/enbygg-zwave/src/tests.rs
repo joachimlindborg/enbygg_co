@@ -69,6 +69,45 @@ fn a_bad_checksum_is_corrupt_and_noise_is_skipped() {
 }
 
 #[test]
+fn a_stray_sof_does_not_swallow_the_frames_after_it() {
+    let version = frame::request(0x15, b"Z-Wave 4.54\0\x01");
+    // Noise that reads as a frame of 8 bytes, whose body is really an ACK and the start of a
+    // frame: the frame is found again, and what follows the bad span is read as usual.
+    let mut bytes = vec![0x01, 0x08, 0x06];
+    bytes.extend(&version);
+    bytes.push(0x18);
+    let mut p = Parser::default();
+    assert_eq!(
+        p.push(&bytes),
+        [
+            Parsed::Corrupt,
+            data(0x15, b"Z-Wave 4.54\0\x01"),
+            Parsed::Frame(Frame::Can)
+        ]
+    );
+    assert!(!p.waiting());
+
+    // Noise that reads as a long frame, whose rest never comes: after the receive time-out its
+    // SOF is dropped and what came after it is read.
+    let mut bytes = vec![0x01, 0xF0, 0x06];
+    bytes.extend(&version);
+    let mut p = Parser::default();
+    assert!(p.push(&bytes).is_empty());
+    assert!(p.waiting() && p.started());
+    assert!(p.push(&[0x42]).is_empty());
+    assert!(
+        !p.started(),
+        "still the same frame: its time-out is not started again"
+    );
+    assert_eq!(
+        p.timed_out(),
+        [Parsed::Frame(Frame::Ack), data(0x15, b"Z-Wave 4.54\0\x01")]
+    );
+    // 0x42 is noise; nothing waits.
+    assert!(!p.waiting());
+}
+
+#[test]
 fn controller_answers_are_read() {
     // As an Aeotec Z-Stick Gen5 answers.
     let v = api::parse_version(b"Z-Wave 4.54\0\x01").unwrap();
@@ -197,6 +236,14 @@ fn a_recorded_meter_report_is_watts() {
             scale: 4,
             value: 230.0
         }
+    );
+    // Scale 7 (version 4): the scale is 8 + Scale 2, the byte after the delta time. One past
+    // what a byte holds is no scale, and no report.
+    let r = cc::parse(&[0x32, 0x02, 0xA1, 0x19, 0x05, 0x00, 0x00, 0x01]).unwrap();
+    assert!(matches!(r, Report::Meter { scale: 9, .. }), "{r:?}");
+    assert_eq!(
+        cc::parse(&[0x32, 0x02, 0xA1, 0x19, 0x05, 0x00, 0x00, 0xFA]),
+        None
     );
     assert_eq!(
         cc::parse(&[0x32, 0x04, 0x01, 0b0011_0101]),

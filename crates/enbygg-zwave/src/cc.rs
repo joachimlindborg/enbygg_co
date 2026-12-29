@@ -228,7 +228,8 @@ pub fn parse(cmd: &[u8]) -> Option<Report> {
             if scale == 7 {
                 let delta = u16::from_be_bytes([byte(2 + size)?, byte(3 + size)?]);
                 let at = if delta == 0 { 4 + size } else { 4 + 2 * size };
-                scale = 8 + byte(at)?;
+                // From the device: a Scale 2 past the last scale is no scale.
+                scale = 8u8.checked_add(byte(at)?)?;
             }
             Report::Meter {
                 kind: first & 0x1F,

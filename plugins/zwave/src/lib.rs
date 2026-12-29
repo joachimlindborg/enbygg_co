@@ -48,6 +48,8 @@ const T_REPLY: u32 = 2;
 const T_RECONNECT: u32 = 3;
 const T_RETRY: u32 = 4;
 const T_PAIRING: u32 = 5;
+/// A frame from the stick began but its rest hasn't come.
+const T_RX: u32 = 6;
 /// How long the stick listens for a device to add or remove.
 const PAIRING_MS: u64 = 60_000;
 /// The entity that adds and removes devices, and its options.
@@ -64,6 +66,9 @@ const NODE_INFO_MS: u64 = 10_000;
 /// answering loses what it is sent meanwhile.
 const REPORT_MS: u64 = 3_000;
 const ATTEMPTS: u8 = 3;
+/// Manufacturer Specific Gets without an answer before a node's entities stop waiting for its
+/// name.
+const MANUFACTURER_TRIES: u8 = 2;
 const BAUD: u32 = 115_200;
 const MAX_BACKOFF_MS: u64 = 60_000;
 /// Commands kept for a sleeping node until it wakes up.
@@ -143,9 +148,11 @@ struct Node {
     ccs: Vec<u8>,
     /// The node information frame was read.
     known: bool,
-    /// The controller was put in its lifeline.
+    /// The controller is in its lifeline: the node confirmed the Association Set.
     lifeline: bool,
     manufacturer: Option<(u16, u16, u16)>,
+    /// Manufacturer Specific Gets that went unanswered.
+    manufacturer_tries: u8,
     /// Multi Channel endpoints; `None` until the device said how many it has.
     endpoints: Option<BTreeMap<u8, Endpoint>>,
     /// A sleeping node that is awake now (it sent a Wake Up Notification).
@@ -241,6 +248,11 @@ impl Plugin for Zwave {
             Event::Timer { id: T_ACK } => self.no_ack(ctx),
             Event::Timer { id: T_RETRY } => self.resend(ctx),
             Event::Timer { id: T_REPLY } => self.no_reply(ctx),
+            Event::Timer { id: T_RX } => {
+                let parsed = self.parser.timed_out();
+                ctx.debug("Z-Wave: dropped a frame from the stick that never ended");
+                self.parsed(parsed, ctx);
+            }
             Event::Timer { id: T_PAIRING } => {
                 if self.pairing.is_some() {
                     ctx.info("Z-Wave: no device was found; stopped listening");
@@ -324,7 +336,12 @@ impl Zwave {
         ctx.cancel_timer(T_REPLY);
         ctx.cancel_timer(T_RETRY);
         ctx.cancel_timer(T_PAIRING);
+        ctx.cancel_timer(T_RX);
         self.pairing = None;
+        // What was queued for them is gone; they are awake again at their next Wake Up.
+        for n in self.nodes.values_mut() {
+            n.awake = false;
+        }
         if !self.lost {
             self.lost = true;
             let why = error.map_or_else(|| "it closed".to_string(), |e| e.message);
@@ -332,7 +349,14 @@ impl Zwave {
                 "lost the Z-Wave stick at {}: {why}; retrying",
                 self.where_()
             ));
-            ctx.all_unavailable();
+            // A sleeping node keeps its last values: it is out of touch most of the time anyway,
+            // and isn't asked again until it wakes up. Everything else waits for the stick.
+            for key in &self.added {
+                let node = key.split('-').next().and_then(|n| n.parse::<u8>().ok());
+                if !node.is_some_and(|n| self.nodes.get(&n).is_some_and(|n| !n.listening)) {
+                    ctx.unavailable(key);
+                }
+            }
         }
         ctx.timer(T_RECONNECT, self.backoff_ms);
         self.backoff_ms = (self.backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -344,6 +368,7 @@ impl Zwave {
         if self.link != Link::Up || self.in_flight.is_some() {
             return;
         }
+        self.sleep_idle();
         // While the stick listens for a device it only takes the steps of that.
         let next = if self.pairing.is_some() {
             self.queue
@@ -387,6 +412,8 @@ impl Zwave {
         self.in_flight = None;
         ctx.cancel_timer(T_ACK);
         ctx.cancel_timer(T_REPLY);
+        // A retry still due was for this job, not the next.
+        ctx.cancel_timer(T_RETRY);
         self.pump(ctx);
     }
 
@@ -434,13 +461,25 @@ impl Zwave {
             Stage::Callback(_) => self.failed(&f.job, ctx),
             Stage::NodeInfo => self.node_info_failed(&f.job, ctx),
             Stage::Response => ctx.debug(format!("no response to {:?}", f.job)),
-            Stage::Report(node) => ctx.debug(format!("Z-Wave node {node} did not report")),
+            Stage::Report(node) => {
+                ctx.debug(format!("Z-Wave node {node} did not report"));
+                if let Job::Send { cmd, .. } = &f.job
+                    && *cmd == cc::manufacturer_specific_get()
+                {
+                    self.no_manufacturer(node, ctx);
+                }
+            }
         }
         self.done(ctx);
     }
 
     fn received(&mut self, data: &[u8], ctx: &mut Ctx) {
-        for p in self.parser.push(data) {
+        let parsed = self.parser.push(data);
+        self.parsed(parsed, ctx);
+    }
+
+    fn parsed(&mut self, parsed: Vec<Parsed>, ctx: &mut Ctx) {
+        for p in parsed {
             match p {
                 Parsed::Corrupt => ctx.send(CONN, vec![frame::NAK]),
                 Parsed::Frame(Frame::Ack) => self.acked(ctx),
@@ -458,6 +497,12 @@ impl Zwave {
                 }
             }
         }
+        // A frame that began now has the Serial API's receive time-out to end.
+        if !self.parser.waiting() {
+            ctx.cancel_timer(T_RX);
+        } else if self.parser.started() {
+            ctx.timer(T_RX, frame::RX_TIMEOUT_MS);
+        }
         // What the frames queued.
         self.pump(ctx);
     }
@@ -468,6 +513,7 @@ impl Zwave {
         };
         if f.stage == Stage::Ack {
             ctx.cancel_timer(T_ACK);
+            ctx.cancel_timer(T_RETRY);
             if matches!(f.job, Job::Pairing { .. }) {
                 // No response: its steps come as requests.
                 self.done(ctx);
@@ -487,6 +533,7 @@ impl Zwave {
             return;
         }
         ctx.cancel_timer(T_ACK);
+        ctx.cancel_timer(T_RETRY);
         match &f.job {
             Job::Send { .. } => {
                 if p.first().copied().unwrap_or(0) == 0 {
@@ -696,41 +743,27 @@ impl Zwave {
                 ));
             }
         }
+        // A sleeping node that woke up for this sleeps again once it has answered (`sleep_idle`).
         self.interview(node, ctx);
-        // A sleeping node that woke up for this may sleep again once it has been asked.
-        self.sleep_again(node, ctx);
         self.save(ctx);
     }
 
     fn node_info_failed(&mut self, job: &Job, ctx: &mut Ctx) {
         if let Job::NodeInfo(node) = job {
+            // A sleeping node that woke up for it sleeps again (`sleep_idle`).
             ctx.debug(format!(
                 "Z-Wave node {node} did not send its node information"
             ));
-            // A sleeping node that woke up should go back to sleep.
-            self.sleep_again(*node, ctx);
         }
     }
 
     /// Learn what a node is and set it up to report to us; then ask for its values.
     fn interview(&mut self, node: u8, ctx: &mut Ctx) {
-        let own = self.own;
-        let Some(n) = self.nodes.get_mut(&node) else {
+        let Some(n) = self.nodes.get(&node) else {
             return;
         };
+        // Its manufacturer and lifeline are asked for first, by `query`.
         let mut cmds = Vec::new();
-        if n.has(id::MANUFACTURER_SPECIFIC) && n.manufacturer.is_none() {
-            cmds.push(cc::manufacturer_specific_get());
-        }
-        if !n.lifeline {
-            if n.has(id::MULTI_CHANNEL_ASSOCIATION) {
-                cmds.push(cc::lifeline(own, true));
-                n.lifeline = true;
-            } else if n.has(id::ASSOCIATION) {
-                cmds.push(cc::lifeline(own, false));
-                n.lifeline = true;
-            }
-        }
         if n.has(id::MULTI_CHANNEL) && n.endpoints.is_none() {
             cmds.push(cc::end_point_get());
         }
@@ -744,8 +777,10 @@ impl Zwave {
         self.query(node, ctx);
     }
 
-    /// Ask a node for its current values, endpoint by endpoint.
+    /// Ask a node for its current values, endpoint by endpoint; first for what it hasn't
+    /// confirmed yet: its manufacturer, and the controller in its lifeline.
     fn query(&mut self, node: u8, ctx: &mut Ctx) {
+        self.setup(node, ctx);
         let Some(n) = self.nodes.get(&node) else {
             return;
         };
@@ -786,6 +821,66 @@ impl Zwave {
         }
     }
 
+    /// What a node is asked until it answers: what names its device, and the lifeline that makes
+    /// it report changes. A saved node that never answered them is asked again.
+    fn setup(&mut self, node: u8, ctx: &mut Ctx) {
+        let own = self.own;
+        let Some(n) = self.nodes.get(&node) else {
+            return;
+        };
+        let mut cmds = Vec::new();
+        if n.has(id::MANUFACTURER_SPECIFIC)
+            && n.manufacturer.is_none()
+            && n.manufacturer_tries < MANUFACTURER_TRIES
+        {
+            cmds.push(cc::manufacturer_specific_get());
+        }
+        if !n.lifeline {
+            if n.has(id::MULTI_CHANNEL_ASSOCIATION) {
+                cmds.push(cc::lifeline(own, true));
+            } else if n.has(id::ASSOCIATION) {
+                cmds.push(cc::lifeline(own, false));
+            }
+        }
+        // One of each at a time.
+        let in_flight = |cmd: &Vec<u8>| {
+            self.in_flight.as_ref().is_some_and(
+                |f| matches!(&f.job, Job::Send { node: m, cmd: c } if *m == node && c == cmd),
+            )
+        };
+        cmds.retain(|cmd| {
+            !n.pending.contains(cmd)
+                && !in_flight(cmd)
+                && !self
+                    .queue
+                    .iter()
+                    .any(|j| matches!(j, Job::Send { node: m, cmd: c } if *m == node && c == cmd))
+        });
+        for cmd in cmds {
+            self.send(node, 0, cmd, ctx);
+        }
+    }
+
+    /// A node didn't answer its Manufacturer Specific Get: asked once more, then its entities
+    /// stop waiting for it.
+    fn no_manufacturer(&mut self, node: u8, ctx: &mut Ctx) {
+        let Some(n) = self.nodes.get(&node) else {
+            return;
+        };
+        if n.manufacturer.is_some() {
+            return;
+        }
+        if n.manufacturer_tries < MANUFACTURER_TRIES {
+            self.setup(node, ctx);
+        } else {
+            ctx.debug(format!(
+                "Z-Wave node {node} does not say who made it: its entities are added without"
+            ));
+            // Its values were dropped while they waited for it: asked again.
+            self.query(node, ctx);
+        }
+    }
+
     /// Send a command to a node's endpoint, now, or when a sleeping node wakes up.
     fn send(&mut self, node: u8, ep: u8, cmd: Vec<u8>, _ctx: &mut Ctx) {
         let cmd = cc::to_endpoint(ep, &cmd);
@@ -799,17 +894,32 @@ impl Zwave {
         }
     }
 
-    fn sleep_again(&mut self, node: u8, ctx: &mut Ctx) {
-        let Some(n) = self.nodes.get_mut(&node) else {
-            return;
-        };
-        if n.awake {
-            n.awake = false;
+    /// Tell each awake sleeping node with nothing more queued for it that it may sleep again.
+    /// Called with nothing in flight, so whatever its answers lead to (supported sensors and
+    /// meters, endpoints) is asked while it is still awake.
+    fn sleep_idle(&mut self) {
+        let queue = &self.queue;
+        let done: Vec<u8> = self
+            .nodes
+            .iter_mut()
+            .filter(|(id, n)| {
+                n.awake
+                    && !n.listening
+                    && !queue.iter().any(|j| match j {
+                        Job::Send { node, .. } | Job::NodeInfo(node) => node == *id,
+                        _ => false,
+                    })
+            })
+            .map(|(id, n)| {
+                n.awake = false;
+                *id
+            })
+            .collect();
+        for node in done {
             self.queue.push_back(Job::Send {
                 node,
                 cmd: cc::wake_up_no_more_information(),
             });
-            self.pump(ctx);
         }
     }
 
@@ -831,14 +941,25 @@ impl Zwave {
         for cmd in pending {
             self.queue.push_back(Job::Send { node, cmd });
         }
+        // It sleeps again once all of it is done (`sleep_idle`).
         self.query(node, ctx);
-        self.sleep_again(node, ctx);
     }
 
     fn delivered(&mut self, job: &Job, ctx: &mut Ctx) {
-        let Job::Send { node, .. } = job else {
+        let Job::Send { node, cmd } = job else {
             return;
         };
+        let own = self.own;
+        let Some(n) = self.nodes.get_mut(node) else {
+            return;
+        };
+        if *cmd == cc::manufacturer_specific_get() {
+            n.manufacturer_tries = n.manufacturer_tries.saturating_add(1);
+        }
+        if !n.lifeline && (*cmd == cc::lifeline(own, true) || *cmd == cc::lifeline(own, false)) {
+            n.lifeline = true;
+            self.save(ctx);
+        }
         let Some(n) = self.nodes.get_mut(node) else {
             return;
         };
@@ -975,7 +1096,15 @@ impl Zwave {
                 ctx.set_number(&key, level.map(f64::from));
             }
             Report::Notification { kind, event, param } => {
+                // Idle for every event of the type: only the sensors it already has. A motion
+                // sensor's idle report is no sign it also has an intrusion sensor.
+                let all =
+                    event == 0 && param.is_none_or(|p| notification(kind, p, None).is_empty());
                 for (name, on) in notification(kind, event, param) {
+                    let key = format!("{node}-{ep}-{}", Thing::Notification(name).key());
+                    if all && !self.added.contains(&key) {
+                        continue;
+                    }
                     let Some(key) = self.ensure(node, ep, Thing::Notification(name), ctx) else {
                         return;
                     };
@@ -1079,6 +1208,8 @@ impl Zwave {
         let key = format!("{node}-{ep}-{}", thing.key());
         if !self.added.contains(&key) {
             if !self.described(node) {
+                // Its manufacturer's report was lost, or never asked for: asked (again).
+                self.setup(node, ctx);
                 return None;
             }
             let device = self.device(node);
@@ -1100,7 +1231,10 @@ impl Zwave {
     fn described(&self, node: u8) -> bool {
         self.nodes.get(&node).is_none_or(|n| {
             !n.listening
-                || (n.known && (n.manufacturer.is_some() || !n.has(id::MANUFACTURER_SPECIFIC)))
+                || (n.known
+                    && (n.manufacturer.is_some()
+                        || !n.has(id::MANUFACTURER_SPECIFIC)
+                        || n.manufacturer_tries >= MANUFACTURER_TRIES))
         })
     }
 

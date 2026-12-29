@@ -49,7 +49,9 @@ to wake one now. What enbygg learned is saved, so a restart doesn't wait for the
 - **Batteries** of battery devices.
 
 Entities are named after the node, "Z-Wave node 4", until you rename them. A device that stops
-answering (unplugged, out of range) shows *unavailable* until it answers again.
+answering (unplugged, out of range) shows *unavailable* until it answers again. If the stick
+itself is lost, mains-powered devices show *unavailable* until it is back, and battery devices
+keep their last values.
 
 ## Adding and removing devices
 
