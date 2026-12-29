@@ -1228,9 +1228,9 @@ impl Plugin for Renamer {
 
     fn handle(&mut self, event: Event, ctx: &mut Ctx) {
         if let Event::Start { .. } = event {
-            ctx.add_entity(entity::sensor("t", "Probe"));
+            ctx.add_entity(entity::sensor("t", "Probe").unit("W"));
             ctx.set_number("t", Some(21.5));
-            ctx.add_entity(entity::sensor("t", "Probe 2"));
+            ctx.add_entity(entity::sensor("t", "Probe 2").unit("kW"));
         }
     }
 }
@@ -1239,6 +1239,7 @@ impl Plugin for Renamer {
 async fn an_entity_announced_again_mid_run_keeps_its_state() {
     let hass = new_hass();
     let dir = tempfile::tempdir().unwrap();
+    let mut events = hass.bus().subscribe_lossless();
     start(
         &hass,
         spec("renamer-a", native::<Renamer>(), json!({})),
@@ -1257,4 +1258,113 @@ async fn an_entity_announced_again_mid_run_keeps_its_state() {
     let s = hass.states().get("sensor.probe").unwrap();
     assert_eq!(s.attributes.get("friendly_name"), Some(&json!("Probe 2")));
     assert_eq!(s.state, "21.5");
+    // The new unit, not the old one's.
+    assert_eq!(s.attributes.get("unit_of_measurement"), Some(&json!("kW")));
+    // It never vanished in between: rules would have seen it go and come back.
+    while let Ok(e) = events.try_recv() {
+        let d = e.data_json();
+        if &*e.event_type == "state_changed" && d["entity_id"] == "sensor.probe" {
+            assert!(!d["new_state"].is_null(), "{d}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_plugins_entities_can_be_deleted() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        &hass,
+        spec("tidy-b", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    running.stop().await;
+    for _ in 0..200 {
+        if hass
+            .states()
+            .get("sensor.thing")
+            .is_some_and(|s| s.attributes.get("restored") == Some(&json!(true)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        hass.states().get("sensor.thing").unwrap().state,
+        "unavailable"
+    );
+    assert!(hass.remove_entity("sensor.thing").is_ok());
+}
+
+static LEAVER_COMMANDS: AtomicU32 = AtomicU32::new(0);
+
+/// A socket that, when switched, leaves and comes back as a door sensor with the same key: a
+/// device re-paired as another kind.
+#[derive(Default)]
+struct Leaver;
+
+impl Plugin for Leaver {
+    fn manifest() -> Manifest {
+        Manifest::new("leaver", "Leaver", "1").domains(&["switch", "binary_sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        match event {
+            Event::Start { .. } => {
+                ctx.add_entity(entity::switch("s", "Socket"));
+                ctx.set_on("s", Some(false));
+            }
+            Event::Command { entity, .. } if entity == "s" => {
+                LEAVER_COMMANDS.fetch_add(1, Ordering::SeqCst);
+                ctx.remove_entity("s");
+                ctx.add_entity(entity::binary_sensor("s", "Socket", None));
+                ctx.set_on("s", Some(true));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kept_entity_takes_no_commands_can_be_deleted_and_its_key_can_come_back() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    start(
+        &hass,
+        spec("leaver-a", native::<Leaver>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "switch.socket", "off").await;
+    let patch = enbygg_core::registry::EntityPatch {
+        area_id: Some(Some("kitchen".into())),
+        ..Default::default()
+    };
+    hass.entities().update("switch.socket", patch).unwrap();
+    let turn_on = || {
+        let mut data = serde_json::Map::new();
+        data.insert("entity_id".into(), json!("switch.socket"));
+        hass.call_service("switch", "turn_on", data, Context::new(None), false)
+    };
+    let _ = turn_on().await;
+    // The same key, as another kind, is a new entity.
+    until(&hass, "binary_sensor.socket", "on").await;
+    let s = hass.states().get("switch.socket").unwrap();
+    assert_eq!(s.state, "unavailable");
+    assert_eq!(s.attributes["restored"], true);
+    assert_eq!(
+        hass.entities()
+            .get("switch.socket")
+            .unwrap()
+            .area_id
+            .as_deref(),
+        Some("kitchen")
+    );
+    // It takes no more commands …
+    let _ = turn_on().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(LEAVER_COMMANDS.load(Ordering::SeqCst), 1);
+    // … and the user can delete it.
+    assert!(hass.remove_entity("switch.socket").is_ok());
+    assert!(hass.entities().get("switch.socket").is_none());
 }

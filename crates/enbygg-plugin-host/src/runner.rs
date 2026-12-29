@@ -135,6 +135,9 @@ pub(crate) struct Runner {
     descs: HashMap<String, EntityDesc>,
     /// The entities this run of the plugin added (or added again).
     claimed: HashSet<String>,
+    /// The last state the plugin published for each entity in this run, shown again when an
+    /// entity is made again mid-run (the plugin sends a state only when it changes).
+    last: HashMap<String, EntityState>,
     conns: HashMap<u32, Conn>,
     timers: HashMap<u32, AbortHandle>,
     requests: HashMap<u32, AbortHandle>,
@@ -174,6 +177,7 @@ impl Runner {
                 entities: HashMap::new(),
                 descs: HashMap::new(),
                 claimed: HashSet::new(),
+                last: HashMap::new(),
                 conns: HashMap::new(),
                 timers: HashMap::new(),
                 requests: HashMap::new(),
@@ -199,6 +203,7 @@ impl Runner {
             self.reset_io();
             self.generation += 1;
             self.claimed.clear();
+            self.last.clear();
             let started = Instant::now();
             let outcome = match self.factory.create() {
                 Ok(mut inst) => self.serve(inst.as_mut(), &mut rx, &mut ctl).await,
@@ -285,6 +290,13 @@ impl Runner {
                 None => {
                     tracing::info!("{}: stopped", self.instance);
                     crate::services::withdraw(&self.hass, &self.manifest, &self.instance);
+                    // Nothing provides its entities any more: they stay, unavailable, with
+                    // the user's changes, and the user can delete them.
+                    for (_, ent) in std::mem::take(&mut self.entities) {
+                        let id = ent.entity().entity_id().to_string();
+                        self.forget(&ent, &id);
+                        self.hass.release_entity(&id);
+                    }
                     return;
                 }
             }
@@ -737,9 +749,9 @@ impl Runner {
             );
             return;
         }
-        // Its last state, when the entity is made again in the middle of a run: the plugin
-        // sends a state only when it changes, so it wouldn't come again.
-        let mut kept_state = None;
+        // Made again in the middle of a run: its last state is shown again, as the plugin sends
+        // a state only when it changes, so it wouldn't come again.
+        let mut replay = false;
         if let Some(old) = self.descs.get(&desc.key) {
             let mid_run = self.claimed.contains(&desc.key);
             self.claimed.insert(desc.key.clone());
@@ -751,9 +763,7 @@ impl Runner {
             // version): made again. The registry entry stays (with the user's changes), unless
             // the domain changed.
             if old.kind.domain() == domain {
-                if mid_run && let Some(ent) = self.entities.get(&desc.key) {
-                    kept_state = self.hass.states().get(ent.entity().entity_id().as_str());
-                }
+                replay = mid_run;
                 self.detach(&desc.key);
             } else {
                 self.remove_entity(&desc.key);
@@ -856,18 +866,23 @@ impl Runner {
         };
         match made {
             Ok(Some(e)) => {
-                if let Some(s) = kept_state {
-                    let mut attributes = (*s.attributes).clone();
-                    for k in ["friendly_name", "icon", "device_class"] {
-                        attributes.remove(k);
-                    }
-                    e.entity().write(&s.state, attributes);
-                }
                 self.hass
                     .mark_loaded(&format!("{}.{domain}", self.manifest.id));
                 self.claimed.insert(desc.key.clone());
                 self.entities.insert(desc.key.clone(), e);
-                self.descs.insert(desc.key.clone(), desc);
+                let key = desc.key.clone();
+                self.descs.insert(key.clone(), desc);
+                if replay {
+                    // Through the new handle, so the new unit, options or name come with it.
+                    match self.last.get(&key).cloned() {
+                        Some(s) => self.update(&key, s),
+                        None => {
+                            if let Some(e) = self.entities.get(&key) {
+                                e.entity().set_unavailable();
+                            }
+                        }
+                    }
+                }
             }
             Ok(None) => {}
             Err(e) => self.warn_once(
@@ -877,8 +892,9 @@ impl Runner {
         }
     }
 
-    /// Drop an entity's state and its place in its domain, keeping its registry entry, so it
-    /// can be made again with the same id.
+    /// Drop an entity's place in its domain, keeping its registry entry and its state, so it
+    /// is made again with the same id and doesn't vanish in between (rules would see it go
+    /// and come back).
     fn detach(&mut self, key: &str) {
         self.descs.remove(key);
         let Some(ent) = self.entities.remove(key) else {
@@ -886,9 +902,6 @@ impl Runner {
         };
         let id = ent.entity().entity_id().to_string();
         self.forget(&ent, &id);
-        self.hass
-            .states()
-            .remove(&id, enbygg_core::Context::default());
     }
 
     /// Take an entity out of its domain (the lights, switches, … it answers for).
@@ -913,6 +926,7 @@ impl Runner {
     fn remove_entity(&mut self, key: &str) {
         self.descs.remove(key);
         self.claimed.remove(key);
+        self.last.remove(key);
         let Some(ent) = self.entities.remove(key) else {
             // Not added in this run: an entry an earlier run left in the registry.
             let uid = format!("{}:{key}", self.instance);
@@ -935,6 +949,7 @@ impl Runner {
             return;
         };
         let id = ent.entity().entity_id().to_string();
+        // Out of its domain first, so service calls no longer reach the plugin for it.
         self.forget(&ent, &id);
         if self
             .hass
@@ -942,8 +957,9 @@ impl Runner {
             .get(&id)
             .is_some_and(|e| e.customised())
         {
-            // The user's renames and rooms aren't thrown away: the entry stays, unavailable.
-            ent.entity().set_unavailable();
+            // The user's renames and rooms aren't thrown away: the entry stays, unavailable,
+            // until they delete it. Adding the key again later takes it over afresh.
+            self.hass.release_entity(&id);
             tracing::info!(
                 "{}: {id} is no longer used, but you changed it, so it stays (unavailable) \
                  until you delete it",
@@ -963,6 +979,7 @@ impl Runner {
             );
             return;
         };
+        self.last.insert(key.to_string(), state.clone());
         let ok = match (ent, state) {
             (
                 Ent::Light(h),

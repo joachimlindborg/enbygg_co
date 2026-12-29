@@ -35,6 +35,11 @@ struct FakeUnit {
     removed: Vec<String>,
     /// Answers for the model register (address 500) in turn, before `holding`'s.
     model_reads: std::collections::VecDeque<u16>,
+    /// Reads that include one of these addresses get no answer from the unit (the gateway
+    /// says so).
+    unanswered: Vec<u16>,
+    /// Reads that included address 500.
+    reads_500: usize,
 }
 
 impl FakeUnit {
@@ -72,7 +77,14 @@ impl FakeUnit {
             broken: Vec::new(),
             removed: Vec::new(),
             model_reads: Default::default(),
+            unanswered: Vec::new(),
+            reads_500: 0,
         }
+    }
+
+    fn reads_of(&self, address: u16) -> usize {
+        assert_eq!(address, 500, "only address 500 is counted");
+        self.reads_500
     }
 
     /// Answer every request the plugin sent since the last call.
@@ -88,6 +100,13 @@ impl FakeUnit {
                     Action::Reply { call, result } => self.replies.push((call, result)),
                     Action::RemoveEntity { entity } => self.removed.push(entity),
                     _ => {}
+                }
+            }
+            if sent.is_empty() && !self.mute {
+                // The model register is read again a few seconds after its first answer.
+                if let Some(due) = h.timers.get(&T_IDENTIFY).copied() {
+                    h.advance(due - h.now_ms);
+                    continue;
                 }
             }
             if sent.is_empty() || self.mute {
@@ -121,7 +140,20 @@ impl FakeUnit {
         let n = if f.unit != self.unit && !self.any_unit {
             pdu::encode_exception(func, Exception::GATEWAY_TARGET_FAILED, &mut out).unwrap()
         } else {
+            if let Ok(ServerRequest::Read { address, count, .. }) = pdu::parse_request(f.pdu)
+                && (address..address + count).contains(&500)
+            {
+                self.reads_500 += 1;
+            }
             match pdu::parse_request(f.pdu) {
+                Ok(ServerRequest::Read { address, count, .. })
+                    if self
+                        .unanswered
+                        .iter()
+                        .any(|b| (address..address + count).contains(b)) =>
+                {
+                    pdu::encode_exception(func, Exception::GATEWAY_TARGET_FAILED, &mut out).unwrap()
+                }
                 Ok(ServerRequest::Read { address, count, .. })
                     if self.limit.is_some_and(|l| address + count > l)
                         || self
@@ -376,6 +408,10 @@ fn a_vtc_has_no_rotor_and_a_vr_drops_the_vtc_defrosting() {
             }
         }
         if sent.is_empty() {
+            if let Some(due) = h.timers.get(&T_IDENTIFY).copied() {
+                h.advance(due - h.now_ms);
+                continue;
+            }
             break;
         }
         for frame in sent {
@@ -444,6 +480,73 @@ fn a_model_read_that_fails_is_tried_again_and_then_adds_the_models_registers() {
     unit.answer(&mut h);
     assert!(text(&h, "defrost_state").is_some());
     assert_eq!(h.number("supply_temperature"), Some(18.2));
+}
+
+#[test]
+fn the_second_model_reading_comes_seconds_later_not_at_once() {
+    // A unit that answers 0 (a VR 400) for a moment at boot: a second read right away would
+    // say 0 again, one seconds later says what it is.
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(500, 5);
+    unit.model_reads = [0].into();
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    // The first read: nothing is added yet, and the second read waits.
+    let first = h.take();
+    for frame in first.iter().filter_map(|a| match a {
+        Action::Send { data, .. } => Some(data.clone()),
+        _ => None,
+    }) {
+        let reply = unit.reply(&frame);
+        h.send(Event::Received {
+            conn: CONN,
+            data: reply,
+        });
+    }
+    assert!(h.entities.is_empty());
+    assert!(
+        !h.actions.iter().any(|a| matches!(a, Action::Send { .. })),
+        "read again at once: {:?}",
+        h.actions
+    );
+    assert!(h.timers.contains_key(&T_IDENTIFY));
+    // Seconds later: 5, and 5 again. A VTC 700, and nothing of the VR 400's.
+    unit.answer(&mut h);
+    assert!(h.entities.contains_key("defrost_state"));
+    assert!(!h.entities.contains_key("rotor_state"));
+    assert!(
+        !unit.log.iter().any(|l| l.contains("VR 400")),
+        "{:?}",
+        unit.log
+    );
+}
+
+#[test]
+fn a_model_register_that_never_answers_is_logged_once_and_tried_less_often() {
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(500, 5);
+    unit.unanswered.push(500);
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    assert!(h.entities.contains_key("supply_temperature"));
+    let mut reads = 0;
+    for _ in 0..12 {
+        h.advance(10_000);
+        let before = unit.reads_of(500);
+        unit.answer(&mut h);
+        reads += unit.reads_of(500) - before;
+    }
+    assert!(reads <= 5, "read {reads} times in 12 cycles");
+    let warned = unit
+        .log
+        .iter()
+        .filter(|l| l.contains("model register"))
+        .count();
+    assert_eq!(warned, 1, "{:?}", unit.log);
+    assert!(
+        !unit.log.iter().any(|l| l.contains("does not answer")),
+        "{:?}",
+        unit.log
+    );
 }
 
 #[test]
@@ -1058,4 +1161,63 @@ fn with_an_offset_a_scan_also_gives_register_numbers() {
     call(&mut h, &mut unit, 2, "scan", json!({"first": 0, "last": 9}));
     let r = reply(&unit, 2).unwrap();
     assert!(r["registers"][5].get("register").is_none(), "{r}");
+}
+
+#[test]
+fn a_model_learned_just_before_the_connection_drops_still_brings_its_registers() {
+    let mut unit = FakeUnit::vtc700();
+    unit.holding.insert(500, 5);
+    unit.unanswered.push(500);
+    let mut h = started(json!({"host": "10.0.0.7", "profile": "systemair-residential"}));
+    unit.answer(&mut h);
+    assert!(!h.entities.contains_key("defrost_state"));
+    // The model register answers from now on. Answer request by request, and drop the
+    // connection right after its second answer, before the version reads.
+    unit.unanswered.clear();
+    let start = unit.reads_500;
+    let mut dropped = false;
+    for _ in 0..8 {
+        h.advance(10_000);
+        loop {
+            let sent: Vec<Vec<u8>> = h
+                .take()
+                .into_iter()
+                .filter_map(|a| match a {
+                    Action::Send { data, .. } => Some(data),
+                    _ => None,
+                })
+                .collect();
+            if sent.is_empty() {
+                break;
+            }
+            for frame in sent {
+                let reply = unit.reply(&frame);
+                h.send(Event::Received {
+                    conn: CONN,
+                    data: reply,
+                });
+                if unit.reads_500 - start == 2 {
+                    h.send(Event::Closed {
+                        conn: CONN,
+                        error: None,
+                    });
+                    dropped = true;
+                    break;
+                }
+            }
+            if dropped {
+                break;
+            }
+        }
+        if dropped {
+            break;
+        }
+    }
+    assert!(dropped, "the model register was never read twice");
+    h.send(Event::Connected {
+        conn: CONN,
+        certificate: None,
+    });
+    unit.answer(&mut h);
+    assert!(h.entities.contains_key("defrost_state"));
 }

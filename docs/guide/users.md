@@ -35,8 +35,10 @@ make a new owner account:
 ## Who can do what
 
 The owner can do everything. Some actions are only ever for an administrator: changing
-automations from the PLC page, and the `rules.*` actions. A user without administrator rights
-(when more users come) can use the dashboards but not change those.
+automations from the PLC page and the `rules.*` actions, and changing a PLC node (its program,
+settings or firmware) or searching its bus, the `plc_nodes.*` actions apart from listing and
+watching nodes. A user without administrator rights (when more users come) can use the
+dashboards but not change those.
 
 ## MQTT logins
 

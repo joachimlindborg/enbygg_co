@@ -55,10 +55,12 @@ VTR, VSR, "Modbus for Residential units" manual D24810):
 
 The plugin reads the unit's model first. A register only some models have becomes an entity only
 on those, so a VR and a VTC each get the defrosting entity that works on them. The model counts
-once it reads the same twice in a row, so a unit that answers zeros for a moment at start isn't
-taken for a VR 400. Entities of another model are removed, except ones you renamed or put in a
-room: those stay, unavailable, until you delete them. The profile never writes the register that
-saves settings to the unit's EEPROM.
+once it reads the same twice in a row, a few seconds apart, so a unit that answers zeros for a
+moment at start isn't taken for a VR 400. On a [PLC node](../../plc-nodes.md) the first reading is
+used at once, because a node reports only when a value changes, but other models' entities are
+deleted only once two readings agree. Entities of another model are removed, except ones you
+renamed or put in a room: those stay, unavailable, take no commands, and you can delete them. The
+profile never writes the register that saves settings to the unit's EEPROM.
 
 ## A device without a profile
 

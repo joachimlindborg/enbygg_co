@@ -178,8 +178,41 @@ fn home_assistant_help_links_go_to_pages_that_exist() {
     assert_eq!(for_ha("/voice_control/"), "/docs/guide/not-in-enbygg");
     assert_eq!(for_ha(""), "/docs/guide/");
     assert_eq!(for_ha("/issues"), "/docs/guide/help");
+    // Templates are left out on purpose: the page that says so, not the config file's.
+    for t in ["/docs/configuration/templating/", "/docs/templating/"] {
+        assert_eq!(
+            for_ha(t),
+            "/docs/guide/not-in-enbygg#left-out-on-purpose",
+            "{t}"
+        );
+    }
     assert_eq!(for_ha("/developers/credits/"), "/docs/guide/help");
     assert_eq!(for_ha("/developers/docs/"), "/docs/writing-plugins");
+}
+
+#[test]
+fn links_out_of_the_guide_open_in_a_new_tab() {
+    let page = render(
+        "guide/index",
+        "# T\n\nSee [the firmware](../../firmware/plc-node/README.md), \
+         [ntfy](https://ntfy.sh) and [History](history.md).\n",
+        None,
+    );
+    // Outside links (GitHub refuses to be framed) open in a new tab; the guide's own don't.
+    assert!(
+        page.contains("href=\"https://ntfy.sh\" target=\"_blank\" rel=\"noopener\">ntfy</a>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("target=\"_blank\" rel=\"noopener\">the firmware</a>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<a href=\"/docs/guide/history\">History</a>"),
+        "{page}"
+    );
+    // The home link doesn't try to lead the page away from inside the panel's frame.
+    assert!(!page.contains("_top"), "{page}");
 }
 
 #[test]

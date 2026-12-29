@@ -214,15 +214,20 @@ pub fn for_ha(path: &str) -> String {
     ]) {
         "guide/help"
     } else if first(&[
+        "docs/templating",
+        "docs/configuration/templating",
+        "integrations/template",
+    ]) {
+        // Left out on purpose: the page says so, and what to use instead.
+        "guide/not-in-enbygg#left-out-on-purpose"
+    } else if first(&[
         "docs/automation",
         "docs/scripts",
         "docs/blueprint",
         "docs/scene",
-        "docs/templating",
         "integrations/automation",
         "integrations/script",
         "integrations/scene",
-        "integrations/template",
         "integrations/blueprint",
     ]) {
         "guide/automations"
@@ -327,6 +332,8 @@ fn render(key: &str, markdown: &str, note: Option<&str>) -> String {
     // Headings get ids, so `page#section` links work.
     let mut events: Vec<Event> = Vec::new();
     let mut in_heading: Option<(HeadingLevel, Vec<Event>)> = None;
+    // For each open link, whether it leads out of the guide (its end is written as HTML).
+    let mut links: Vec<bool> = Vec::new();
     for ev in Parser::new_ext(body, opts) {
         match ev {
             Event::Start(Tag::Heading { level, .. }) => in_heading = Some((level, Vec::new())),
@@ -355,12 +362,43 @@ fn render(key: &str, markdown: &str, note: Option<&str>) -> String {
                 title,
                 id,
             }) => {
-                let ev = Event::Start(Tag::Link {
-                    link_type,
-                    dest_url: link(key, &dest_url).into(),
-                    title,
-                    id,
-                });
+                let dest = link(key, &dest_url);
+                // A link out of the guide opens in a new tab: in the sidebar's Docs panel it
+                // would open inside the frame, and most sites refuse to be framed.
+                let outside = dest.starts_with("http://") || dest.starts_with("https://");
+                links.push(outside);
+                let ev = if outside {
+                    let title = if title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" title=\"{}\"", escape(&title))
+                    };
+                    Event::Html(
+                        format!(
+                            "<a href=\"{}\"{title} target=\"_blank\" rel=\"noopener\">",
+                            escape(&dest)
+                        )
+                        .into(),
+                    )
+                } else {
+                    Event::Start(Tag::Link {
+                        link_type,
+                        dest_url: dest.into(),
+                        title,
+                        id,
+                    })
+                };
+                match &mut in_heading {
+                    Some((_, inner)) => inner.push(ev),
+                    None => events.push(ev),
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                let ev = if links.pop().unwrap_or(false) {
+                    Event::Html("</a>".into())
+                } else {
+                    Event::End(TagEnd::Link)
+                };
                 match &mut in_heading {
                     Some((_, inner)) => inner.push(ev),
                     None => events.push(ev),
@@ -420,7 +458,18 @@ fn render(key: &str, markdown: &str, note: Option<&str>) -> String {
 <title>{title} · enbygg</title>
 <link rel="icon" href="/static/icons/favicon.ico">
 <style>{STYLE}</style></head>
-<body><header><a class="home" href="/" target="_top">enbygg</a><a href="/docs/">Guide</a></header>
+<body><header><a class="home" href="/">enbygg</a><a href="/docs/">Guide</a></header>
+<script>
+// In the sidebar's Docs panel (a frame that may not lead the page away) the app is right
+// there: the name is just a name.
+if (window.self !== window.top) {{
+  const a = document.querySelector("a.home");
+  const s = document.createElement("span");
+  s.className = "home";
+  s.textContent = a.textContent;
+  a.replaceWith(s);
+}}
+</script>
 <div class="wrap"><nav>{nav}</nav>
 <main>{note}{content}<footer><a href="{source}" target="_blank" rel="noopener">Edit this page on GitHub</a></footer></main></div>
 </body></html>"#,
