@@ -343,6 +343,59 @@ async fn a_call_that_waited_out_a_restart_is_turned_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_running_plugin_takes_a_new_config_and_stops_on_request() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |text: &str| {
+        let hass = hass.clone();
+        let data = json!({"text": text})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        async move {
+            hass.call_service("echo", "ask", data, Context::default(), true)
+                .await
+                .map_err(|e| e.to_string())
+                .map(|r| r.unwrap_or_default())
+        }
+    };
+    let running = start(
+        &hass,
+        spec("echo-a", native::<Echo>(), json!({"name": "first"})),
+        dir.path(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "first");
+
+    // A new config restarts it with that config.
+    running.reconfigure(native::<Echo>(), json!({"name": "second"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "second");
+
+    // A config the plugin refuses stops it; the next good one starts it again.
+    running.reconfigure(native::<Echo>(), json!({"fail": true}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ask("hi").await.unwrap_err();
+    assert!(e.contains("no echo plugin is running"), "{e}");
+    running.reconfigure(native::<Echo>(), json!({"name": "third"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "third");
+
+    // After a crash it waits 5 s to restart, but a new config starts it at once.
+    let e = ask("crash").await.unwrap_err();
+    assert!(e.contains("restarted"), "{e}");
+    let t = tokio::time::Instant::now();
+    running.reconfigure(native::<Echo>(), json!({"name": "fourth"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask("hi").await.unwrap()["from"], "fourth");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+    // Stopped for good: its service goes, since no instance is left.
+    running.stop().await;
+    assert!(!hass.services().has("echo", "ask"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn plugin_services_reach_the_named_instance() {
     let hass = new_hass();
     let dir = tempfile::tempdir().unwrap();
@@ -1033,6 +1086,102 @@ async fn a_plugin_can_remove_an_entry_an_earlier_run_left() {
     );
 }
 
+/// A switch named after its config, a sensor when `extra` is set; refuses `fail`.
+#[derive(Default)]
+struct Lamp;
+
+impl Plugin for Lamp {
+    fn manifest() -> Manifest {
+        Manifest::new("lamp", "Lamp", "1").domains(&["switch", "sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        match event {
+            Event::Start { config, .. } => {
+                if config["fail"] == true {
+                    ctx.fail("bad config");
+                    return;
+                }
+                let name = config["name"].as_str().unwrap_or("Lamp");
+                ctx.add_entity(entity::switch("a", name));
+                ctx.set_on("a", Some(false));
+                if config["extra"] == true {
+                    ctx.add_entity(entity::sensor("b", "Lamp extra"));
+                    ctx.set_number("b", Some(1.0));
+                }
+                ctx.entities_done();
+            }
+            Event::Command { entity, .. } => ctx.set_on(&entity, Some(true)),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_config_renames_drops_and_reconnects_entities() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        &hass,
+        spec(
+            "lamp-a",
+            native::<Lamp>(),
+            json!({"name": "Lamp", "extra": true}),
+        ),
+        dir.path(),
+    );
+    until(&hass, "sensor.lamp_extra", "1").await;
+    until(&hass, "switch.lamp", "off").await;
+
+    // A new name shows under the same id; the sensor the new config doesn't have goes.
+    running.reconfigure(native::<Lamp>(), json!({"name": "Hall lamp"}));
+    for _ in 0..500 {
+        if hass.states().get("sensor.lamp_extra").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hass.states().get("sensor.lamp_extra").is_none());
+    assert!(
+        hass.entities()
+            .filter(|e| e.unique_id == "lamp-a:b")
+            .is_empty()
+    );
+    let s = hass.states().get("switch.lamp").unwrap();
+    assert_eq!(s.attributes.get("friendly_name"), Some(&json!("Hall lamp")));
+
+    // Refused, then started again: the switch still takes commands.
+    running.reconfigure(native::<Lamp>(), json!({"fail": true}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    running.reconfigure(native::<Lamp>(), json!({"name": "Hall lamp"}));
+    until(&hass, "switch.lamp", "off").await;
+    let data = json!({"entity_id": "switch.lamp"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    hass.call_service("switch", "turn_on", data, Context::default(), false)
+        .await
+        .unwrap();
+    until(&hass, "switch.lamp", "on").await;
+}
+
+#[tokio::test]
+async fn an_instance_given_another_plugin_drops_the_old_ones_services() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(&hass, spec("x", native::<Echo>(), json!({})), dir.path());
+    for _ in 0..500 {
+        if hass.services().has("echo", "ask") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hass.services().has("echo", "ask"));
+    running.reconfigure(native::<Lamp>(), json!({}));
+    until(&hass, "switch.lamp", "off").await;
+    assert!(!hass.services().has("echo", "ask"));
+}
+
 #[tokio::test]
 async fn an_entry_the_user_changed_is_kept_when_the_plugin_removes_it() {
     let hass = new_hass();
@@ -1065,6 +1214,87 @@ async fn an_entry_the_user_changed_is_kept_when_the_plugin_removes_it() {
     // The plugin asked for it to go, but the user's change isn't thrown away.
     let kept = hass.entities().get(id.as_str()).unwrap();
     assert_eq!(kept.area_id.as_deref(), Some("kitchen"));
+}
+
+/// Adds its sensor, sets it, then announces it again with a new name (a device whose firmware
+/// version changed, say), as plugins that follow a device's announcements do.
+#[derive(Default)]
+struct Renamer;
+
+impl Plugin for Renamer {
+    fn manifest() -> Manifest {
+        Manifest::new("renamer", "Renamer", "1").domains(&["sensor"])
+    }
+
+    fn handle(&mut self, event: Event, ctx: &mut Ctx) {
+        if let Event::Start { .. } = event {
+            ctx.add_entity(entity::sensor("t", "Probe").unit("W"));
+            ctx.set_number("t", Some(21.5));
+            ctx.add_entity(entity::sensor("t", "Probe 2").unit("kW"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_entity_announced_again_mid_run_keeps_its_state() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = hass.bus().subscribe_lossless();
+    start(
+        &hass,
+        spec("renamer-a", native::<Renamer>(), json!({})),
+        dir.path(),
+    );
+    for _ in 0..500 {
+        if hass
+            .states()
+            .get("sensor.probe")
+            .is_some_and(|s| s.attributes.get("friendly_name") == Some(&json!("Probe 2")))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let s = hass.states().get("sensor.probe").unwrap();
+    assert_eq!(s.attributes.get("friendly_name"), Some(&json!("Probe 2")));
+    assert_eq!(s.state, "21.5");
+    // The new unit, not the old one's.
+    assert_eq!(s.attributes.get("unit_of_measurement"), Some(&json!("kW")));
+    // It never vanished in between: rules would have seen it go and come back.
+    while let Ok(e) = events.try_recv() {
+        let d = e.data_json();
+        if &*e.event_type == "state_changed" && d["entity_id"] == "sensor.probe" {
+            assert!(!d["new_state"].is_null(), "{d}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_plugins_entities_can_be_deleted() {
+    let hass = new_hass();
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        &hass,
+        spec("tidy-b", native::<Tidy>(), json!({})),
+        dir.path(),
+    );
+    until(&hass, "sensor.thing", "1").await;
+    running.stop().await;
+    for _ in 0..200 {
+        if hass
+            .states()
+            .get("sensor.thing")
+            .is_some_and(|s| s.attributes.get("restored") == Some(&json!(true)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        hass.states().get("sensor.thing").unwrap().state,
+        "unavailable"
+    );
+    assert!(hass.remove_entity("sensor.thing").is_ok());
 }
 
 static LEAVER_COMMANDS: AtomicU32 = AtomicU32::new(0);

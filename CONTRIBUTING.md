@@ -87,6 +87,13 @@ Where to put something:
 - **Rules behave like a PLC.** Structured Text follows IEC 61131-3, including timer and edge
   semantics. The event-driven engine must give the same results as scanning every cycle; the
   equivalence tests in `enbygg-rules` check that, so add to them when you change the engine.
+- **Changing the config never needs a restart.** A component takes a new config section while it
+  runs and applies only the difference: a changed Modbus device reconnects that device, a new
+  plugin instance starts, a removed one stops, and the rest keep running. A section that fails to
+  parse or check is refused with the file, line and key, and the old config stays in force. When
+  you add a component or a setting, add a test that changes it live. If something truly can't
+  change live yet, say so in its docs and in the log ("`http.port` applies at the next start"),
+  and treat that as a gap, not as how it works.
 - **Don't copy Home Assistant's bad parts.** Speak its API so its frontend and apps work, but
   leave out what makes it hard to use (Jinja templates, YAML automations). Build what its users ask
   for and never get.

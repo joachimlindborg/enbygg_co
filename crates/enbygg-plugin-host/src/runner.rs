@@ -22,6 +22,7 @@ use enbygg_core::{DeviceInfo, EntityHandle, EntityInfo, Hass, ServiceError, asyn
 use enbygg_plugin::entity::{Command, EntityDesc, EntityState, Kind, StateClass};
 use enbygg_plugin::{Action, Envelope, ErrorKind, Event, Json, Level, Manifest, Tls};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -61,6 +62,18 @@ pub(crate) enum Msg {
     },
 }
 
+/// Changes to a running instance, on a channel of their own so they also reach an instance
+/// waiting to restart after a crash.
+pub(crate) enum Control {
+    /// Restart now with this config (and plugin: a rebuilt `.wasm` file).
+    Reconfigure {
+        factory: Arc<dyn Factory>,
+        config: Json,
+    },
+    /// Stop for good: the instance left the config.
+    Stop,
+}
+
 enum Ent {
     Light(LightHandle),
     Switch(SwitchHandle),
@@ -97,6 +110,11 @@ enum Outcome {
     Running,
     Crashed(String),
     Failed,
+    Reconfigure {
+        factory: Arc<dyn Factory>,
+        config: Json,
+    },
+    Stopped,
 }
 
 pub(crate) struct Runner {
@@ -107,9 +125,19 @@ pub(crate) struct Runner {
     storage: PathBuf,
     factory: Arc<dyn Factory>,
     tx: mpsc::Sender<Msg>,
+    /// The queue the plugin's lights and switches send commands to. Shared, so entities made
+    /// before a failed plugin started again reach the new queue.
+    entity_tx: Arc<Mutex<mpsc::Sender<Msg>>>,
     generation: u64,
     allowed: Vec<(String, String)>,
     entities: HashMap<String, Ent>,
+    /// What each entity was added as, to see a changed name, room or kind after a restart.
+    descs: HashMap<String, EntityDesc>,
+    /// The entities this run of the plugin added (or added again).
+    claimed: HashSet<String>,
+    /// The last state the plugin published for each entity in this run, shown again when an
+    /// entity is made again mid-run (the plugin sends a state only when it changes).
+    last: HashMap<String, EntityState>,
     conns: HashMap<u32, Conn>,
     timers: HashMap<u32, AbortHandle>,
     requests: HashMap<u32, AbortHandle>,
@@ -117,6 +145,10 @@ pub(crate) struct Runner {
     calls: HashMap<u32, oneshot::Sender<Result<Json, String>>>,
     next_call: u32,
     warned: HashSet<String>,
+    /// Whether anyone still holds the handle that changes or stops it.
+    ctl_open: bool,
+    /// Set while the plugin has refused its config and waits for a new one.
+    pub(crate) failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Runner {
@@ -138,47 +170,75 @@ impl Runner {
                 config,
                 storage,
                 factory,
+                entity_tx: Arc::new(Mutex::new(tx.clone())),
                 tx,
                 generation: 0,
                 allowed,
                 entities: HashMap::new(),
+                descs: HashMap::new(),
+                claimed: HashSet::new(),
+                last: HashMap::new(),
                 conns: HashMap::new(),
                 timers: HashMap::new(),
                 requests: HashMap::new(),
                 calls: HashMap::new(),
                 next_call: 0,
                 warned: HashSet::new(),
+                ctl_open: true,
+                failed: Arc::default(),
             },
             rx,
         )
     }
 
-    pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
+    pub(crate) async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Msg>,
+        mut ctl: mpsc::UnboundedReceiver<Control>,
+    ) {
         self.hass.mark_loaded(&self.manifest.id);
-        crate::services::offer(
-            &self.hass,
-            &self.manifest,
-            &self.instance,
-            &self.config,
-            self.tx.clone(),
-        );
+        self.offer();
         let mut backoff = RESTART_MIN;
         loop {
             self.reset_io();
             self.generation += 1;
+            self.claimed.clear();
+            self.last.clear();
             let started = Instant::now();
             let outcome = match self.factory.create() {
-                Ok(mut inst) => self.serve(inst.as_mut(), &mut rx).await,
+                Ok(mut inst) => self.serve(inst.as_mut(), &mut rx, &mut ctl).await,
                 Err(e) => Outcome::Crashed(format!("could not start: {e}")),
             };
             self.reset_io();
             for e in self.entities.values() {
                 e.entity().set_unavailable();
             }
-            match outcome {
-                Outcome::Running => return,
-                // Done for good: dropping the queue makes commands fail with "not running".
-                Outcome::Failed => return,
+            // What to start next: a new config, or nothing (stop for good).
+            let next = match outcome {
+                Outcome::Running | Outcome::Stopped => None,
+                // Done for good unless the config changes: dropping the queue makes commands fail
+                // with "not running", and the services say it stopped.
+                Outcome::Failed => {
+                    drop(std::mem::replace(&mut rx, mpsc::channel(1).1));
+                    self.failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let next = match ctl.recv().await {
+                        Some(Control::Reconfigure { factory, config }) => Some((factory, config)),
+                        Some(Control::Stop) => None,
+                        // Nobody can start it again: its services keep saying why it stopped.
+                        None => return,
+                    };
+                    self.failed
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    if next.is_some() {
+                        let (tx, new_rx) = mpsc::channel(QUEUE);
+                        *self.entity_tx.lock() = tx.clone();
+                        self.tx = tx;
+                        rx = new_rx;
+                    }
+                    next
+                }
+                Outcome::Reconfigure { factory, config } => Some((factory, config)),
                 Outcome::Crashed(why) => {
                     if started.elapsed() > STABLE {
                         backoff = RESTART_MIN;
@@ -188,14 +248,77 @@ impl Runner {
                         self.instance,
                         backoff.as_secs()
                     );
-                    tokio::time::sleep(backoff).await;
+                    let sleep = tokio::time::sleep(backoff);
                     backoff = (backoff * 2).min(RESTART_MAX);
+                    tokio::pin!(sleep);
+                    let control = loop {
+                        tokio::select! {
+                            _ = &mut sleep => break None,
+                            c = ctl.recv(), if self.ctl_open => match c {
+                                Some(c) => break Some(c),
+                                // Nobody can change it any more: keep waiting.
+                                None => self.ctl_open = false,
+                            },
+                        }
+                    };
+                    match control {
+                        None => continue,
+                        Some(Control::Reconfigure { factory, config }) => Some((factory, config)),
+                        Some(Control::Stop) => None,
+                    }
+                }
+            };
+            match next {
+                Some((factory, config)) => {
+                    tracing::info!("{}: new config: restarting the plugin", self.instance);
+                    let manifest = factory.manifest().clone();
+                    if manifest != self.manifest {
+                        // Another plugin, or a rebuilt one: its old services go, the new ones
+                        // come with offer().
+                        crate::services::withdraw(&self.hass, &self.manifest, &self.instance);
+                        if manifest.id != self.manifest.id {
+                            self.hass.mark_loaded(&manifest.id);
+                        }
+                    }
+                    self.manifest = manifest;
+                    self.allowed = allowed(&self.manifest, &config);
+                    self.factory = factory;
+                    self.config = config;
+                    self.offer();
+                    backoff = RESTART_MIN;
+                }
+                None => {
+                    tracing::info!("{}: stopped", self.instance);
+                    crate::services::withdraw(&self.hass, &self.manifest, &self.instance);
+                    // Nothing provides its entities any more: they stay, unavailable, with
+                    // the user's changes, and the user can delete them.
+                    for (_, ent) in std::mem::take(&mut self.entities) {
+                        let id = ent.entity().entity_id().to_string();
+                        self.forget(&ent, &id);
+                        self.hass.release_entity(&id);
+                    }
+                    return;
                 }
             }
         }
     }
 
-    async fn serve(&mut self, inst: &mut dyn Instance, rx: &mut mpsc::Receiver<Msg>) -> Outcome {
+    fn offer(&self) {
+        crate::services::offer(
+            &self.hass,
+            &self.manifest,
+            &self.instance,
+            &self.config,
+            self.tx.clone(),
+        );
+    }
+
+    async fn serve(
+        &mut self,
+        inst: &mut dyn Instance,
+        rx: &mut mpsc::Receiver<Msg>,
+        ctl: &mut mpsc::UnboundedReceiver<Control>,
+    ) -> Outcome {
         let start = Event::Start {
             config: self.config.clone(),
             stored: self.load(),
@@ -204,7 +327,26 @@ impl Runner {
             Outcome::Running => {}
             other => return other,
         }
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                // Config changes come first, so a busy plugin can't hold one back.
+                biased;
+                c = ctl.recv(), if self.ctl_open => match c {
+                    Some(Control::Reconfigure { factory, config }) => {
+                        return Outcome::Reconfigure { factory, config };
+                    }
+                    Some(Control::Stop) => return Outcome::Stopped,
+                    // The handle was dropped: nobody can change it any more, so it just runs.
+                    None => {
+                        self.ctl_open = false;
+                        continue;
+                    }
+                },
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => return Outcome::Running,
+                },
+            };
             let event = match msg {
                 Msg::Event { generation, event } if generation == self.generation => event,
                 Msg::Event { .. } => continue,
@@ -249,7 +391,6 @@ impl Runner {
                 other => return other,
             }
         }
-        Outcome::Running
     }
 
     fn deliver(&mut self, inst: &mut dyn Instance, event: Event) -> Outcome {
@@ -323,6 +464,17 @@ impl Runner {
                 }
             }
             Action::RemoveEntity { entity } => self.remove_entity(&entity),
+            Action::EntitiesDone => {
+                let gone: Vec<String> = self
+                    .entities
+                    .keys()
+                    .filter(|k| !self.claimed.contains(*k))
+                    .cloned()
+                    .collect();
+                for key in gone {
+                    self.remove_entity(&key);
+                }
+            }
             Action::Unavailable { entity: None } => {
                 for e in self.entities.values() {
                     e.entity().set_unavailable();
@@ -597,9 +749,25 @@ impl Runner {
             );
             return;
         }
-        if self.entities.contains_key(&desc.key) {
-            // Re-added after a restart: keep the entity and its id.
-            return;
+        // Made again in the middle of a run: its last state is shown again, as the plugin sends
+        // a state only when it changes, so it wouldn't come again.
+        let mut replay = false;
+        if let Some(old) = self.descs.get(&desc.key) {
+            let mid_run = self.claimed.contains(&desc.key);
+            self.claimed.insert(desc.key.clone());
+            if *old == desc {
+                // Re-added after a restart: keep the entity and its id.
+                return;
+            }
+            // Its name, icon, device or kind changed (with the config, or a device's firmware
+            // version): made again. The registry entry stays (with the user's changes), unless
+            // the domain changed.
+            if old.kind.domain() == domain {
+                replay = mid_run;
+                self.detach(&desc.key);
+            } else {
+                self.remove_entity(&desc.key);
+            }
         }
         let mut info = EntityInfo::new(
             &self.manifest.id,
@@ -625,7 +793,7 @@ impl Runner {
         }
         let hass = self.hass.clone();
         let proxy = || PluginEntity {
-            tx: self.tx.clone(),
+            tx: self.entity_tx.clone(),
             key: desc.key.clone(),
         };
         let made = match &desc.kind {
@@ -700,7 +868,21 @@ impl Runner {
             Ok(Some(e)) => {
                 self.hass
                     .mark_loaded(&format!("{}.{domain}", self.manifest.id));
-                self.entities.insert(desc.key, e);
+                self.claimed.insert(desc.key.clone());
+                self.entities.insert(desc.key.clone(), e);
+                let key = desc.key.clone();
+                self.descs.insert(key.clone(), desc);
+                if replay {
+                    // Through the new handle, so the new unit, options or name come with it.
+                    match self.last.get(&key).cloned() {
+                        Some(s) => self.update(&key, s),
+                        None => {
+                            if let Some(e) = self.entities.get(&key) {
+                                e.entity().set_unavailable();
+                            }
+                        }
+                    }
+                }
             }
             Ok(None) => {}
             Err(e) => self.warn_once(
@@ -710,7 +892,41 @@ impl Runner {
         }
     }
 
+    /// Drop an entity's place in its domain, keeping its registry entry and its state, so it
+    /// is made again with the same id and doesn't vanish in between (rules would see it go
+    /// and come back).
+    fn detach(&mut self, key: &str) {
+        self.descs.remove(key);
+        let Some(ent) = self.entities.remove(key) else {
+            return;
+        };
+        let id = ent.entity().entity_id().to_string();
+        self.forget(&ent, &id);
+    }
+
+    /// Take an entity out of its domain (the lights, switches, … it answers for).
+    fn forget(&self, ent: &Ent, id: &str) {
+        match ent {
+            Ent::Light(_) => {
+                light::remove(&self.hass, id);
+            }
+            Ent::Switch(_) => {
+                switch::remove(&self.hass, id);
+            }
+            Ent::Select(_) => {
+                select::remove(&self.hass, id);
+            }
+            Ent::Notify(_) => {
+                notify::remove(&self.hass, id);
+            }
+            Ent::Binary(_) | Ent::Sensor(_) => {}
+        }
+    }
+
     fn remove_entity(&mut self, key: &str) {
+        self.descs.remove(key);
+        self.claimed.remove(key);
+        self.last.remove(key);
         let Some(ent) = self.entities.remove(key) else {
             // Not added in this run: an entry an earlier run left in the registry.
             let uid = format!("{}:{key}", self.instance);
@@ -734,21 +950,7 @@ impl Runner {
         };
         let id = ent.entity().entity_id().to_string();
         // Out of its domain first, so service calls no longer reach the plugin for it.
-        match &ent {
-            Ent::Light(_) => {
-                light::remove(&self.hass, &id);
-            }
-            Ent::Switch(_) => {
-                switch::remove(&self.hass, &id);
-            }
-            Ent::Select(_) => {
-                select::remove(&self.hass, &id);
-            }
-            Ent::Notify(_) => {
-                notify::remove(&self.hass, &id);
-            }
-            Ent::Binary(_) | Ent::Sensor(_) => {}
-        }
+        self.forget(&ent, &id);
         if self
             .hass
             .entities()
@@ -777,6 +979,7 @@ impl Runner {
             );
             return;
         };
+        self.last.insert(key.to_string(), state.clone());
         let ok = match (ent, state) {
             (
                 Ent::Light(h),
@@ -919,19 +1122,19 @@ pub(crate) fn allowed(manifest: &Manifest, config: &Json) -> Vec<(String, String
 
 /// What a light or switch of a plugin is to the core: commands go into the plugin's queue.
 struct PluginEntity {
-    tx: mpsc::Sender<Msg>,
+    tx: Arc<Mutex<mpsc::Sender<Msg>>>,
     key: String,
 }
 
 impl PluginEntity {
     async fn command(&self, command: Command) -> Result<(), ServiceError> {
-        self.tx
-            .send(Msg::Command {
-                entity: self.key.clone(),
-                command,
-            })
-            .await
-            .map_err(|_| ServiceError::Failed("the plugin is not running".into()))
+        let tx = self.tx.lock().clone();
+        tx.send(Msg::Command {
+            entity: self.key.clone(),
+            command,
+        })
+        .await
+        .map_err(|_| ServiceError::Failed("the plugin is not running".into()))
     }
 }
 

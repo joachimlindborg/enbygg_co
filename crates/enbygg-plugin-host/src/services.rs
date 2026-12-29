@@ -205,6 +205,30 @@ pub(crate) fn offer(
     }
 }
 
+/// `instance` stopped for good: calls no longer go to it, and a plugin with no instance left
+/// offers no services.
+pub(crate) fn withdraw(hass: &Hass, manifest: &Manifest, instance: &str) {
+    if manifest.services.is_empty() {
+        return;
+    }
+    let dir = hass.extension::<Directory>();
+    let mut endpoints = dir.endpoints.lock();
+    let Some(m) = endpoints.get_mut(&manifest.id) else {
+        return;
+    };
+    m.remove(instance);
+    if !m.is_empty() {
+        return;
+    }
+    endpoints.remove(&manifest.id);
+    let mut owned = dir.owned.lock();
+    for svc in &manifest.services {
+        if owned.remove(&(manifest.id.clone(), svc.name.clone())) {
+            hass.services().remove(&manifest.id, &svc.name);
+        }
+    }
+}
+
 async fn route(
     dir: &Directory,
     plugin: &str,

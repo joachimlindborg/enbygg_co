@@ -156,8 +156,37 @@ struct Inner {
 
 type Shared = Arc<Mutex<Inner>>;
 
+/// The running PLC node service, for changing its config live.
+#[derive(Clone)]
+pub struct PlcNodes {
+    inner: Shared,
+}
+
+impl PlcNodes {
+    /// A new `[[plc_nodes.modbus]]` list: only the devices that changed are touched, and the
+    /// nodes they are on get their new device list.
+    pub fn reconfigure_modbus(&self, list: Vec<modbus::ModbusDevice>) {
+        // Built under the lock, so a node's hello, values or a command in the meantime never
+        // finds an empty list. Making entities takes no lock of ours (values do it already,
+        // when a model becomes known), and events go out through channels.
+        let mut g = self.inner.lock();
+        let hass = g.hass.clone();
+        let old = std::mem::take(&mut g.buses);
+        g.buses = modbus::reconfigure(&hass, &Arc::downgrade(&self.inner), old, list);
+        let online: Vec<String> = g
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.online)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in online {
+            g.send_bus(&id);
+        }
+    }
+}
+
 /// Start talking to PLC nodes. Returns an error if the master key cannot be read or created.
-pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
+pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<PlcNodes, String> {
     let master = master_key(&config.storage)?;
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (in_tx, mut in_rx) = mpsc::unbounded_channel();
@@ -215,7 +244,7 @@ pub fn start(hass: &Hass, config: PlcNodesConfig) -> Result<(), String> {
             }
         }
     });
-    Ok(())
+    Ok(PlcNodes { inner })
 }
 
 fn on_incoming(shared: &Shared, msg: client::Incoming) {
@@ -426,7 +455,11 @@ impl Inner {
             .iter()
             .filter(|d| modbus::on_node(d, id, &node.hello))
             .collect();
-        if devices.is_empty() {
+        // A node whose devices were all taken out of the config gets an empty list, so it stops
+        // polling them; one that never had any is left alone.
+        let had = node.status["bus"]["hash"].is_string()
+            || node.bus_sent.as_deref().is_some_and(|h| !h.is_empty());
+        if devices.is_empty() && !had {
             return;
         }
         let name = node.hello["name"].as_str().unwrap_or(id).to_string();
@@ -453,14 +486,18 @@ impl Inner {
         {
             return;
         }
-        tracing::info!(
-            "plc nodes: sending {name} its RS-485 devices: {}",
-            devices
-                .iter()
-                .map(|d| d.cfg.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        if devices.is_empty() {
+            tracing::info!("plc nodes: telling {name} it has no RS-485 devices any more");
+        } else {
+            tracing::info!(
+                "plc nodes: sending {name} its RS-485 devices: {}",
+                devices
+                    .iter()
+                    .map(|d| d.cfg.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let key = self.key(id);
         let counter = self.next_counter();
         self.publish(

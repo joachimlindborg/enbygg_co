@@ -382,6 +382,10 @@ pub enum Action {
     RemoveEntity {
         entity: String,
     },
+    /// Every entity this run has is added: the host removes those an earlier run (before a
+    /// config change) added and this one didn't. Plugins that find entities over time, and
+    /// can't know they have them all, don't send it.
+    EntitiesDone,
     Connect {
         conn: u32,
         host: String,
@@ -518,6 +522,11 @@ impl Ctx {
     }
 
     /// Remove an entity for good (the device was deleted), with its saved settings.
+    /// Say every entity of this run is added; see [`Action::EntitiesDone`].
+    pub fn entities_done(&mut self) {
+        self.push(Action::EntitiesDone);
+    }
+
     pub fn remove_entity(&mut self, entity: &str) {
         self.push(Action::RemoveEntity {
             entity: entity.into(),

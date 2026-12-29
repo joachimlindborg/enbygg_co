@@ -795,11 +795,59 @@ forwarding a tiny device's history to a bigger enbygg, and InfluxDB/Prometheus e
 ## 9. Ease of use
 
 - **One static binary.** Default config is written on first start; no YAML is needed to see the UI.
-- **Nothing needs a restart.** Config, automations and integrations reload live (M1+).
+- **Nothing needs a restart.** Config, automations and integrations reload live. See below.
 - **Safe mode:** `--safe-mode` starts with no integrations.
 - **Errors name the file, line and key**, and appear in the UI as repairs.
 - **Import from HA (M3):** `.storage` registries (entities, devices, areas). Automations later, through a converter to DSL text (§7).
 - **Upgrades can be rolled back:** the previous binary is kept next to the current one.
+
+### Reconfiguring without restarts
+
+Restarting Home Assistant to apply a YAML change is one of its worst habits: every integration
+reconnects, automations lose their timers, and a typo can leave the house without a server. In
+enbygg, changing a setting changes only what it is about.
+
+**Today** (`crates/enbygg/src/live.rs`), `enbygg.toml` is watched, and these change live:
+automations (`.rules` and `.st` files), every `[[plugin]]` instance (started, restarted with its
+new section, or stopped; a rebuilt `.wasm` file counts as a change), the `[[plc_nodes.modbus]]`
+devices (only the changed ones move), and turning `[plc_nodes]` on. The other sections (`[core]`,
+`[http]`, `[mqtt]`, `[history]`, `[rules]`, `[demo]`, and `[plc_nodes]`' broker) still apply at
+the next start, and the log says so when one changes. They are the gaps left in this section.
+
+**How it works:**
+
+1. **One watcher** follows `enbygg.toml` (and files it names). A change is parsed and checked as a
+   whole first; if anything is wrong, nothing changes, and the error (file, line, key) is logged
+   and shown as a repair. The running config stays in force.
+2. **Diff by section and by item.** Each section is compared with the running one, and items in
+   lists (`[[plugin]]`, `[[plc_nodes.modbus]]`, `[[dirigera]]`) by their identity (instance id,
+   node + device name), not by position. Unchanged items are left alone.
+3. **Each component owns its reload.** A component's `start` returns a handle with
+   `reconfigure(new) -> Result<(), String>` and `stop()`. The handle applies the difference:
+   - **Plugin instances:** a new one starts, a removed one stops (its entities turn unavailable,
+     then go once the user removes them), a changed one restarts with the new config and keeps its
+     storage, entity ids and history.
+   - **PLC nodes and their Modbus devices:** a changed device gets a new `bus` message (the node
+     reopens the port with the new speed or parity); its entities are kept unless its registers
+     changed. Nodes stay connected.
+   - **MQTT client and broker:** users and retained settings change in place; a changed address or
+     port reconnects (client) or rebinds (broker), and clients reconnect on their own.
+   - **History:** retention and downsampling change in place; nothing recorded is lost.
+   - **HTTP and API:** users and the frontend path change in place; a new bind address or port
+     opens the new listener before closing the old one.
+   - **Core (`[core]`: name, location, units, time zone):** updated in place, with
+     `core_config_updated` fired as HA does.
+4. **Triggers:** saving the file (looked at every 2 s), and `homeassistant.reload_all` (the
+   frontend's Developer tools → YAML → "All YAML configuration"), which answers with what changed
+   or what is wrong.
+5. **Settings pages write the same file.** Changing a setting in the UI rewrites `enbygg.toml`,
+   keeping comments and order, and goes through the same path. The file stays the one source.
+
+**Restarts that remain:** a new version of the binary (the rollback rule above covers it), and
+`--safe-mode`. Restarting from the UI is possible but never required to apply a setting.
+
+**Tests:** each component has a test that changes its section while it runs and checks that only
+the changed part restarted (other entities keep their state, other connections stay up).
 
 ## 10. Compatibility and testing
 
@@ -837,7 +885,7 @@ Pick wasmi unless it misses the tiny budget by more than 2 MiB or its call overh
 | | Scope | Done when |
 |---|---|---|
 | **M0** | Kernel, HA API, auth, demo integration | The official frontend logs in, shows demo entities and toggles them; unit tests pass |
-| **M1** | Persistence of registries (done), rules engine with Structured Text and the rules DSL (done), live monitoring, Zigbee2MQTT (done: plugin on its own device list, and a built-in broker), differential test harness | A real Zigbee2MQTT home runs on a Pi with DSL rules; replay tests in CI |
+| **M1** | Persistence of registries (done), rules engine with Structured Text and the rules DSL (done), live monitoring, Zigbee2MQTT (done: plugin on its own device list, and a built-in broker), live reload of `enbygg.toml` (§9), differential test harness | A real Zigbee2MQTT home runs on a Pi with DSL rules; editing any setting in `enbygg.toml` applies without a restart; replay tests in CI |
 | **M2** | UI rule builder and online-monitoring view (done: the PLC manager); plugin SDK, WASM plugin host (wasmi) and capability manifest (done), process plugins | An unmodified ST program runs; a DSL rule written in the UI builder runs; a sandboxed WASM integration controls a real device |
 | **M3** | ESPHome, Matter, history (done), HA import, plain-English rules | Daily driver for a typical home |
 
