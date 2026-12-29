@@ -97,6 +97,9 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../brand/mask-icon.svg"),
     ),
     ("icons/enbygg.svg", include_bytes!("../brand/logo.svg")),
+    // The Open Home Foundation's logos (About page, onboarding): enbygg's instead.
+    ("icons/ohf.svg", include_bytes!("../brand/logo.svg")),
+    ("icons/logo_ohf.svg", include_bytes!("../brand/logo.svg")),
     (
         "images/home-assistant-logo-loading.svg",
         include_bytes!("../brand/logo-loading.svg"),
@@ -166,22 +169,10 @@ const SIDEBAR_TITLE: (&str, &str) = (
     "this.sidebarTitle=\"enbygg\"",
 );
 
-/// Find the frontend chunk that sets the sidebar title and return its file name and patched
-/// contents. Returns `None` if this frontend build does not contain the text.
-pub fn patch_sidebar(frontend_latest: &std::path::Path) -> Option<(String, String)> {
-    for entry in std::fs::read_dir(frontend_latest).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".js") {
-            continue;
-        }
-        let Ok(js) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        if js.contains(SIDEBAR_TITLE.0) {
-            return Some((name, js.replacen(SIDEBAR_TITLE.0, SIDEBAR_TITLE.1, 1)));
-        }
-    }
-    None
+/// A frontend file with enbygg's sidebar title, if it sets the title.
+pub fn retitle(js: &str) -> Option<String> {
+    js.contains(SIDEBAR_TITLE.0)
+        .then(|| js.replacen(SIDEBAR_TITLE.0, SIDEBAR_TITLE.1, 1))
 }
 
 /// The rust colour scale, from darkest (05) to lightest (95).
@@ -272,15 +263,8 @@ mod tests {
 
     #[test]
     fn patches_sidebar_title() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.js"), "x").unwrap();
-        std::fs::write(
-            dir.path().join("b.js"),
-            "constructor(){this.sidebarTitle=\"Home Assistant\",this.y=1}",
-        )
-        .unwrap();
-        let (name, js) = patch_sidebar(dir.path()).unwrap();
-        assert_eq!(name, "b.js");
+        assert_eq!(retitle("x"), None);
+        let js = retitle("constructor(){this.sidebarTitle=\"Home Assistant\",this.y=1}").unwrap();
         assert!(js.contains("this.sidebarTitle=\"enbygg\""));
     }
 

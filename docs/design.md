@@ -551,7 +551,7 @@ outputs behave). Each request re-simulates from the start, which is cheap becaus
 scans when something happens. The simulator is pure Rust with no I/O, so the same engine also runs
 in the browser: `enbygg-rules` builds without its `server` feature (the runner and tokio), and
 `crates/enbygg-rules-wasm` exports it to a web page as a 657 KB WebAssembly module with no imports
-and no JavaScript glue library. The [rules playground](play/) on the docs site uses it;
+and no JavaScript glue library. The [rules playground](https://joakimeriksson.github.io/enbygg/play/) on the docs site uses it;
 `scripts/build-playground.sh` rebuilds it into `docs/play/`.
 
 ### PLC programs on ESP32 nodes

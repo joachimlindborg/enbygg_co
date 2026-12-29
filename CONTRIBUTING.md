@@ -118,8 +118,15 @@ Log messages, errors and UI text are read by people who are not developers:
 - One warning when something breaks and one line when it works again, not a message per retry.
 - Never log passwords, tokens or keys.
 
-A new plugin or setting gets a section in the README; a change to a rules language also updates
+A new plugin or setting is documented in the user guide, [docs/guide](docs/guide/index.md): a
+plugin gets its own page under `docs/guide/plugins/`, a setting goes in
+[configuration.md](docs/guide/configuration.md), saying whether it applies live. A new page is
+listed in `NAV` in `crates/enbygg-docs/src/lib.rs`; the docs crate's tests check that every page
+is listed and every link leads somewhere. A change to a rules language also updates
 [docs/tutorial.md](docs/tutorial.md).
+
+The guide is for people who run enbygg, not for developers: say what to do and what happens, in
+plain words, and never send readers to Home Assistant's documentation for help with enbygg.
 
 ## Commits and pull requests
 

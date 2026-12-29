@@ -1,446 +1,53 @@
 # enbygg
 
-A minimal Home Assistant core in Rust. It speaks Home Assistant's WebSocket and REST APIs, so the
-official HA frontend and Companion apps work unchanged, and it is built to run on a Raspberry Pi or
-a small embedded board.
+A small, fast home automation core in Rust. It speaks Home Assistant's WebSocket and REST APIs,
+so Home Assistant's web interface and phone app work with it, and it is built to run on a
+Raspberry Pi or a small Proxmox container, in about 30 MB of memory.
 
-Status: **M0 done, M1 in progress.** The kernel, HA API, auth, a demo integration, the rules
-engine and plugins (built in or WebAssembly) work: the official HA frontend logs in, shows the
-entities by area and toggles them, and rules run as `automation.*` entities. Entities, devices and
-areas, and the names and rooms you give them, are kept across restarts in HA's own `.storage`
-format. Zigbee devices appear through Zigbee2MQTT, read from its own device list, and enbygg can
-be its MQTT broker. History is recorded in a small compressed store (about 2 bytes a reading),
-so HA's history panel and Energy dashboard work, and enbygg's own Graphs page shows any sensor
-over a day or a year. See [docs/design.md](docs/design.md)
-for the design, comparison with other projects and the roadmap, and
-[docs/architecture.md](docs/architecture.md) for a tour of the server.
+**[Read the guide](docs/guide/index.md)**: install, configuration, devices, automations, history,
+backups and troubleshooting. The same guide is built into enbygg, under **Docs** in the sidebar.
 
-[![enbygg architecture: the HA frontend and apps talk to one enbygg binary; inside, an API edge, a kernel with an event bus, a rules engine and a plugin host; plugins talk to a P1 meter and an IKEA DIRIGERA hub](docs/architecture.svg)](docs/architecture.md)
+[![enbygg architecture: the HA frontend and apps talk to one enbygg binary; inside, an API edge, a kernel with an event bus, a rules engine and a plugin host; plugins talk to hubs, meters and devices](docs/architecture.svg)](docs/architecture.md)
 
-## Rules
+## What it does
 
-Automations live in `config/rules/` and reload a few seconds after you save; there is nothing to
-restart. Two languages, one engine:
+- **Automations that read like what you mean**, in `.rules` files, or IEC 61131-3 Structured
+  Text when you want full control. One engine, with a PLC page that shows live values, an editor
+  that checks as you type and a simulator. [Automations](docs/guide/automations.md),
+  [tutorial](docs/tutorial.md), [playground](https://joakimeriksson.github.io/enbygg/play/).
 
-**`.rules` files**, written the way you would say it:
+  ```text
+  rule "Hallway light at night"
+  while motion in hallway and sun is down
+    hallway light on
+    keep 2 min after
+  ```
 
-```text
-rule "Hallway light at night"
-while motion in hallway and sun is down
-  hallway light on
-  keep 2 min after
+- **No restarts.** Edit `enbygg.toml`, a rule or a program, and only what changed restarts, within
+  seconds. A mistake is refused with what's wrong, and the running setup stays.
+- **Devices** through plugins, built in or sandboxed as WebAssembly: IKEA DIRIGERA, Philips Hue,
+  Zigbee2MQTT (with enbygg as the MQTT broker), Shelly, MQTT discovery, P1/HAN meters, Modbus,
+  ntfy notifications. [Devices and plugins](docs/guide/plugins/index.md).
+- **History** in a compressed store (about 2 bytes a reading) with averages as it ages and a
+  size budget; Home Assistant's history and Energy pages work, and enbygg's Graphs page shows any
+  sensor over a day or a year. [History and graphs](docs/guide/history.md).
+- **PLC nodes**: Structured Text running on ESP32 boards with relays and RS-485, deployed and
+  watched from enbygg, and running on when the network is down. [PLC nodes](docs/plc-nodes.md).
 
-when front door opens and nobody home
-  notify phone "Front door opened while nobody is home!"
-
-at 07:00 on weekdays
-  kitchen ceiling on at 40%, warm
-  coffee maker on for 20 min
-
-when bathroom humidity goes above 70
-  set ventilation to high
-```
-
-**`.st` files**: IEC 61131-3 Structured Text, as on a PLC, with variables bound to entities:
-
-```iecst
-PROGRAM LivingRoom
-VAR_INPUT  dark : BOOL; {entity 'sun.sun' is 'below_horizon'} END_VAR
-VAR_OUTPUT lamp : BOOL; {entity 'light.living_room_lamp' brightness_pct := 50} END_VAR
-VAR        hold : TOF; END_VAR
-hold(IN := dark AND NOW_TOD() >= TOD#17:00:00, PT := T#10m);
-lamp := hold.Q;
-END_PROGRAM
-```
-
-Each `.rules` rule is translated to Structured Text, so both follow IEC 61131-3 timing and scan
-semantics ([conformance table](docs/design.md#iec-61131-3-conformance)). Errors name the line and
-suggest fixes. In a `.rules` file, a rule with a problem is left out and the others run; it starts
-by itself when the device it names appears. A Structured Text file with an error leaves its
-previous version running. When two files drive the same device continuously (`while` rules,
-bound outputs), the editor and the log say so before they fight over it. The first start writes
-examples that use the demo's entities.
-
-The **PLC** page in the sidebar manages them: every program's live values inline in its logic,
-timers counting down, online writes, start/stop/run once, and an editor with syntax highlighting
-that checks as you type, explains the word under the cursor, and runs the file as soon as you save
-it. New files start from templates filled in with your own devices. The **Try it** tab runs a file
-against simulated devices on a clock of its own (1×, 10×, 60×), so you can flip inputs and watch
-what the program would do without touching anything real.
-
-**New to this? Start with the [tutorial](docs/tutorial.md)**: from a first rule to a PLC program
-with timers, edges and counters. The **[rules playground](https://joakimeriksson.github.io/enbygg/play/)** runs the same engine in
-your browser (compiled to WebAssembly) against a simulated house, so you can try rules without
-installing anything.
-To run a program on an ESP32 instead, see [PLC nodes](docs/plc-nodes.md).
-
-**Cyclic PLC programs run event-driven.** A program on a 100 ms task would scan 864,000 times a
-day; enbygg skips the scans that would change nothing and wakes the program only when an input
-changes, a timer falls due or a watched time of day arrives, always on the task's own ticks. The
-calls it makes are identical to scanning every cycle, which the tests check against the cyclic
-semantics; in a simulated day the scans drop by 99.92 %
-([how and why](docs/design.md#cyclic-plc-programs-run-event-driven-with-identical-results)).
-Programs that can't be converted (they read a timer's `ET`, or never come to rest) keep scanning
-every cycle, and the PLC page says why.
-
-## History and graphs
-
-enbygg records every state change in `config/history/`, compressed to about 2 bytes a reading,
-and keeps averages as data gets older: every reading for 30 days, 5-minute averages for a year,
-hourly averages forever. A size budget (1 GB by default) caps it all; when history outgrows it,
-the oldest readings go first. Nothing to purge, no database to repair.
-
-- **Graphs** in the sidebar: pick sensors by name or room, choose a range or drag across a graph
-  to zoom, hover for values. Long ranges show averages with the lowest and highest values as a
-  band; a strip under each graph shows where it is every reading and where averages. CSV
-  download, and how much the history takes.
-- **Energy** and **History** in the sidebar are Home Assistant's own pages, fed from the same
-  store. The Energy page walks you through its setup the first time (later changes:
-  `/config/energy`): a P1 meter's "Energy import" and "Energy export" are the grid connection; plugs with
-  energy sensors are individual devices.
-
-All of it is configurable:
-
-```toml
-[history]
-budget_mb = 1024
-keep_raw = "30d"          # every reading
-keep_5min = "1y"          # 5-minute averages
-keep_hourly = "forever"   # hourly averages
-flush = "1m"              # how often to write; longer is kinder to SD cards
-downsample = "lttb"       # how graphs thin readings: "lttb", "minmax" or "none"
-exclude = ["sensor.*_linkquality"]
-
-[history.entity."sensor.*_power"]
-min_interval = "30s"      # store at most one reading every 30 s (averages still see them all)
-```
-
-To try the graphs with a week of made-up data:
-`cargo run --release -p enbygg-history --example seed_demo -- /tmp/try/config`, then
-`enbygg --config /tmp/try/config`.
+Status: **M0 done, M1 in progress.** See [docs/design.md](docs/design.md) for the design, the
+comparison with other projects and the roadmap, and [docs/architecture.md](docs/architecture.md)
+for a tour of the server.
 
 ## Quick start
 
 ```sh
-scripts/fetch-frontend.sh          # the official HA frontend, pinned version (needs curl, python3, unzip)
+scripts/fetch-frontend.sh          # Home Assistant's web interface, pinned version
 cargo run --release                # serves http://localhost:8123
 ```
 
 The first start writes `config/enbygg.toml` and creates the owner account `admin`, printing its
-password in the log (set `ENBYGG_ADMIN_PASSWORD` to choose it). Change it under **Profile**.
-
-Edit `enbygg.toml` while enbygg runs: plugins and Modbus devices take the change within a few
-seconds, and only what changed restarts. A mistake is refused with what's wrong, and the running
-config stays. The log names any setting that still applies only at the next start.
-
-```text
-enbygg [--config DIR] [--frontend DIR] [--port N] [--safe-mode] [--verbose]
-enbygg plugins     # list the built-in plugins and their settings
-```
-
-## Areas and devices
-
-Integrations and plugins put their entities on devices, and a device that knows its room (an IKEA
-hub's, the demo's) lands in that area. Change names, icons and areas under **Settings → Areas** and
-**Devices & entities**; changes are saved in `config/.storage/core.*_registry` and apply at once.
-Service calls can target an area or a device, and rules can name things by area: `while motion in
-attic` / `attic light on` finds the motion sensor and the light in the Attic, whatever they are
-called. An entity whose integration is gone, or not started yet, shows as `unavailable` instead of
-disappearing.
-
-## Plugins
-
-Devices come in through plugins. Each `[[plugin]]` section in `enbygg.toml` starts one instance:
-
-```toml
-[[plugin]]
-use = "p1"              # a plugin built into enbygg (`enbygg plugins` lists them)
-host = "192.168.1.60"
-
-[[plugin]]
-wasm = "plugins/my-device.wasm"   # or a WebAssembly plugin, run sandboxed
-host = "192.168.1.70"
-```
-
-A plugin is a state machine written against the [`enbygg-plugin`](crates/enbygg-plugin) SDK:
-events go in (bytes arrived, HTTP reply, timer, a command for one of its entities) and actions
-come out (add an entity, publish a state, connect, send, set a timer). It never does I/O itself,
-so the same code runs compiled in, sandboxed as `.wasm`, or in a test with no network. The host
-checks every connection against the plugin's manifest, pins TLS certificates of devices on your
-network (or checks a public server's certificate the way a browser does), and restarts a
-crashed plugin with its entities `unavailable` meanwhile. See [docs/design.md](docs/design.md) §6.
-
-Two plugins are included as examples:
-
-### P1 / HAN electricity meter (`use = "p1"`)
-
-For meters with a P1 or HAN port whose DSMR telegrams are re-sent on TCP by a reader (ser2net,
-ESP-based P1 dongles, "telnet" P1 gateways):
-
-```toml
-[[plugin]]
-use = "p1"
-host = "192.168.1.60"
-port = 23            # default
-# name = "Meter"     # optional prefix for the sensor names
-```
-
-Sensors appear on the first telegram: energy import and export (total and per tariff), power
-import, export and net (`sensor.power` goes negative when exporting), per-phase power, voltage
-and current, reactive power and energy, gas or water from M-Bus sub-meters, tariff and
-power-failure counts. Energy sensors are `total_increasing`, so they work in the energy
-dashboard. Telegrams that fail their CRC are dropped; a reader that goes quiet for a minute is
-reconnected.
-
-### IKEA DIRIGERA (`use = "dirigera"`)
-
-```toml
-[[plugin]]
-use = "dirigera"
-host = "192.168.1.40"
-```
-
-On first start the log (and an `enbygg_plugin_notice` event) asks you to press the action
-button on the bottom of the hub. The token and the hub's certificate are then saved in
-`config/.storage/enbygg.plugin.dirigera-<host>` (readable by you only), and later connections
-accept only that certificate. A refused token starts pairing again; a changed certificate stops
-the plugin and says which file to delete to pair afresh.
-
-- **Devices:** lights (on/off, brightness, colour temperature), plugs with power and energy,
-  motion, door/window, water-leak, environment and light sensors, and battery levels, named as
-  in the IKEA app, so rules can say `sofa lamp on`. Each hub device is a device in enbygg, and
-  its IKEA room becomes an area the first time it is seen, so `living room lights` works too. Blinds and speakers are not supported yet.
-- **Live updates** over the hub's event stream; commands go to the hub one attribute at a time,
-  in order.
-- The hub's API is unofficial; the plugin follows the community libraries and is tested against
-  a mock hub over real TLS, not yet against a real hub.
-
-The older `[[dirigera]] host = "…"` form still works.
-
-### Philips Hue
-
-```toml
-[[plugin]]
-use = "hue"
-host = "192.168.1.30"   # the Hue Bridge
-```
-
-On first start, press the round link button on the bridge when the log asks. enbygg gets its own
-key, so the Hue app and other systems paired with the bridge keep working. Lights (on/off,
-brightness, colour temperature), motion, temperature, light level and contact sensors, batteries
-and dimmer buttons appear with their Hue names and rooms, and change live over the bridge's event
-stream. Tested against recorded API responses, not yet against a real bridge.
-
-### Zigbee devices through Zigbee2MQTT
-
-[Zigbee2MQTT](https://www.zigbee2mqtt.io) runs a Zigbee USB stick and publishes every paired
-device, with what it can do, on MQTT. enbygg reads that device list directly
-(`zigbee2mqtt/bridge/devices`): lights, plugs and sensors appear with their names, units and
-availability, with no templates and nothing to set up per device. A friendly name like
-`Kök/Taklampa` puts the device "Taklampa" in the room Kök.
-
-Turn on enbygg's built-in broker and point Zigbee2MQTT at this machine; no separate Mosquitto
-needed:
-
-```toml
-[mqtt]
-broker = true          # listens on port 1883
-[mqtt.users]           # optional, but without logins anyone on the network may connect
-zigbee2mqtt = "pick-a-password"
-```
-
-In Zigbee2MQTT's `configuration.yaml`, set `mqtt.server: mqtt://<enbygg's address>:1883` with that
-user and password. Its Home Assistant integration (`homeassistant:`) is not needed. Retained
-messages are kept in `.storage/mqtt.retained`, so devices are back at once after a restart.
-
-Already have a broker? Use it instead:
-
-```toml
-[[plugin]]
-use = "zigbee2mqtt"
-host = "192.168.1.10"  # default 127.0.0.1
-port = 1883
-username = "enbygg"
-password = "…"
-# base_topic = "zigbee2mqtt"
-```
-
-- **Supported:** lights (on/off, brightness, colour temperature), switches and plugs, sensors
-  (temperature, humidity, pressure, illuminance, power, energy, battery, CO₂, …), binary sensors
-  (motion, presence, contact, water leak, smoke, gas, …) and remotes' button presses (`action`).
-  Device and bridge availability, renames and removals in Zigbee2MQTT follow through.
-- **Not yet:** covers, locks, climate and fans (listed in the log: "climate devices are not
-  supported yet; skipping Radiator"), and colour (lights are offered with brightness and colour
-  temperature).
-
-### Shelly (`use = "shelly"`)
-
-Shelly plugs, relays and energy meters, over their local API: no cloud, no MQTT.
-
-```toml
-[[plugin]]
-use = "shelly"
-host = "192.168.1.40"
-# name = "Dishwasher"   # else the name set in the Shelly app, else the model
-# password = "…"        # if the Shelly asks for a login (Gen 1 for now)
-# poll = 5              # seconds between readings, for Gen 1 devices
-```
-
-Each relay becomes a switch, its meter gives power and energy (kWh, ready for the Energy
-dashboard), plus voltage and current where the device measures them, and the device's
-temperature, Wi-Fi signal and whether a firmware update is waiting. First-generation devices
-(Plug S, 1PM, 2.5, EM, 3EM) are read every few seconds; Gen 2 and later (Plus, Pro, Gen 3 and 4)
-send each change at once over a WebSocket. Add one `[[plugin]]` per Shelly.
-
-### Other MQTT devices (`use = "mqtt"`)
-
-Many bridges and firmwares announce their values with Home Assistant's MQTT discovery
-(`homeassistant/…/config`): Tasmota, OpenMQTTGateway, a ThermIQ heat-pump bridge, home-made
-scripts. This plugin reads those announcements as plain data, so the sensors appear by themselves
-with their names, units and device:
-
-```toml
-[[plugin]]
-use = "mqtt"
-host = "192.168.1.20"        # the broker the devices publish to
-# username = "enbygg"
-# password = "…"
-# discovery_prefix = "homeassistant"
-```
-
-- **No templates.** A `value_template` that only points at a field
-  (`{{ value_json.temperature }}`, optionally with `| float`, `| int` or `| round(1)`) is read
-  directly; anything more is skipped, and the log names the announcement and the template.
-- **Supported:** sensors (numbers and text) and binary sensors, short key names (`stat_t`, `dev`, …)
-  and the `~` topic base, availability topics, and `expire_after`: a bridge that stops publishing
-  makes its values unavailable instead of frozen.
-- **Read-only.** Switches, climate and the rest are listed in the log, and nothing is ever sent to
-  the devices.
-
-### The heat pump page
-
-With a heat pump among the sensors, a **Heat pump** page appears in the sidebar: a schematic of
-the ground loop, compressor, heating circuit, house and hot-water tank with every value in place.
-Pipes take the colour of their real temperature, pumps spin and stripes flow while they run, and
-the temperature drops across the ground loop and the radiators are worked out. Below it: what runs
-now and for how long, the last 24 hours with the compressor's running time, and every value.
-Click any value for its graph.
-
-Sensor names differ a lot between makes ("Brine in", NIBE's "BT10", "köldbärare in"), so the
-page's first guess comes from names in English and Swedish. **Choose sensors** corrects it, and
-the choice is saved on the server for everyone.
-
-### Modbus devices (`use = "modbus"`)
-
-Ventilation units, heat pumps, inverters and meters with Modbus. Devices on RS-485 (Modbus RTU)
-are reached through a Modbus TCP gateway: a cheap serial-to-Ethernet adapter or an ESP32.
-
-```toml
-[[plugin]]
-use = "modbus"
-host = "192.168.1.70"            # the device, or the RS-485 gateway
-unit = 1                         # the Modbus address behind the gateway (default 1)
-profile = "systemair-residential"
-name = "Ventilation"
-room = "Pannrum"
-# poll = 10                      # seconds between reads
-# read_only = true               # never write
-```
-
-A **profile** says which registers a device has and what they mean
-(`crates/enbygg-modbus/profiles/*.toml`). The first one is for Systemair residential units with the
-older control board (VR, VTC, VTR, VSR; the "Modbus for Residential units" manual): fan level as a
-select (Off, Low, Normal, High, Auto), fan speeds and the airflow set for each level, the five
-temperatures, the temperature set point, heaters, the rotor's status, defrosting, filter days and
-alarms. The plugin reads the model register first ("the device says it is a VTC 700"). A register
-only some models have says so (`models = ["VTC 300", "VTC 700"]`, names from the profile's
-`identify`), and becomes an entity only on those: a VTC and a VR each get the defrosting entity
-that works on them, not one that never changes. The model counts once it reads the same twice in
-a row, a few seconds apart, so a unit that answers zeros for a moment at start isn't taken for a
-VR 400. On a PLC node the first reading is used at once (a node reports only when a value
-changes), but other models' entities are deleted only once two readings agree. Entities of
-another model are removed, except ones you renamed or put in a room: those stay, unavailable,
-take no commands, and you can delete them. Only the fan level is writable, and the profile
-never writes the register that saves settings to the unit's EEPROM.
-
-No profile yet? List registers in the config, with the same fields:
-
-```toml
-[[plugin.register]]
-key = "flow_temperature"
-name = "Flow temperature"
-register = 40008
-type = "i16"          # u16 (default), i16, u32, i32, f32
-scale = 0.1
-unit = "°C"
-device_class = "temperature"
-```
-
-Reads are grouped into as few requests as the device allows and sent one at a time. A unit that
-doesn't answer is logged once ("unit 7 does not answer: the gateway got no answer from that
-unit"), and its entities turn unavailable until it does. Try it without hardware:
-`cargo run -p enbygg-plugin-modbus --example sim_systemair` simulates a VTC 700 on port 5020.
-
-**A device nobody documented?** Set only `host` (and `name`): the plugin connects and reads
-nothing, so you can explore it. Two services do that, from Developer tools → Actions or
-`POST /api/services/modbus/<service>?return_response`. Both only read, and they take turns with the
-normal polling:
-
-- `modbus.find` tries each unit address behind a gateway (`first`/`last`, default 1–247) and lists
-  the units that answer. If nothing answers, it says whether the gateway answered for them (check
-  the RS-485 wiring and the gateway's speed and parity) or nothing did. If every address answers,
-  it's a plain Modbus TCP device rather than a gateway. A search that could take over 25 minutes
-  if nothing answers (units × `timeout_ms`, doubled when polling runs in between) is refused with
-  how many units fit.
-- `modbus.scan` reads a range (`table`: holding, input, coil or discrete; `first`/`last`, default
-  0–1999; `unit` for another unit behind the same gateway) and lists every register that answered,
-  as unsigned, signed and hex. **Scan, change one thing on the device, scan again**: the second
-  answer's `changed` lists the registers that differ, which is how you find which is which. A
-  second scan that is narrower or wider compares only the registers both read. Addresses are protocol addresses (from 0); with an `offset`,
-  each result also gives its `register` number, which is what `[[plugin.register]]` takes. One
-  scan reads at most 10 000
-  registers, and a find or scan that is still going after 25 minutes answers with what it has
-  and where to go on from (`first`).
-
-With several Modbus devices, say which with `instance`: its `name`, its `host` or its id.
-- Tested against a fake Zigbee2MQTT
-  (`cargo run -p enbygg-mqtt-broker --example fake_zigbee2mqtt -- 127.0.0.1:1883 user pass`),
-  not yet against real hardware.
-
-### Phone notifications through ntfy (`use = "ntfy"`)
-
-[ntfy](https://ntfy.sh) is a free app for Android and iPhone. With this plugin, `notify phone
-"…"` in a rule (or the `notify.phone` service) reaches your phone:
-
-```toml
-[[plugin]]
-use = "ntfy"
-# name = "phone"       # the notifier: notify.phone
-# topic = "…"          # made up for you on first start if left out
-# host = "ntfy.sh"     # or your own ntfy server (with port, http = true, token)
-```
-
-On first start the plugin makes up a long random topic and logs the address to subscribe to in
-the ntfy app (*Subscribe to topic*, then paste it). Anyone who knows a topic on ntfy.sh can read
-it, so keep it to yourself, or run your own ntfy server.
-
-```
-rule "Water alarm"
-when water in bathroom
-  notify phone urgent "Water in the bathroom!"
-```
-
-`urgent` rings even when the phone is on silent; `high`, `low` and `quietly` also work. From
-the service, `data` takes `priority`, `tags` (emoji names, such as `warning`) and `click` (a
-link to open). Messages that can't be delivered are tried again after 5 s, 30 s, 2 min and
-10 min.
-
-### Building the WebAssembly versions
-
-```sh
-rustup target add wasm32-unknown-unknown   # once
-scripts/build-plugins.sh                    # dist/plugins/*.wasm
-```
+password in the log (set `ENBYGG_ADMIN_PASSWORD` to choose it). Then follow
+[Install and first start](docs/guide/install.md).
 
 ## Layout
 
@@ -449,7 +56,8 @@ scripts/build-plugins.sh                    # dist/plugins/*.wasm
 | `crates/enbygg` | The binary: config, command line, wiring; every optional part is a feature |
 | `crates/enbygg-core` | Kernel: event bus, state machine, services, registries, typed domains |
 | `crates/enbygg-ids` | Entity ids and slugs, shared by the kernel and the rules languages |
-| `crates/enbygg-ha-api` | HA WebSocket and REST APIs, login, frontend files; enbygg's Graphs, PLC and heat-pump pages |
+| `crates/enbygg-ha-api` | HA WebSocket and REST APIs, login, frontend files (with Home Assistant's links taken out); enbygg's Graphs, PLC, heat-pump and docs pages |
+| `crates/enbygg-docs` | The user guide (`docs/`), built into the binary and served at `/docs` |
 | `crates/enbygg-history` | History: compressed time-series store, downsampling, size budget, statistics, graph queries |
 | `crates/enbygg-rules` | Rules engine: Structured Text compiler, bytecode VM, IEC function blocks and tasks, runner |
 | `crates/enbygg-rules-dsl` | The `.rules` language, translated to Structured Text |
@@ -484,7 +92,8 @@ scripts/build-plugins.sh                # WebAssembly plugins; the host tests th
 cargo run --release -p enbygg-rules --example bench   # rules engine timing
 ```
 
-End-to-end checks against a running server are in [tests/e2e](tests/e2e).
+End-to-end checks against a running server are in [tests/e2e](tests/e2e). The user guide is in
+[docs/guide](docs/guide/index.md); see CONTRIBUTING.md for keeping it up to date.
 
 ## License
 

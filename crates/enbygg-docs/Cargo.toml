@@ -1,0 +1,13 @@
+[package]
+name = "enbygg-docs"
+description = "enbygg's user guide, built into the server and served at /docs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[lints]
+workspace = true
