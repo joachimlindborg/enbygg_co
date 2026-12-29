@@ -508,17 +508,12 @@ async fn a_ventilation_unit_on_a_nodes_rs485_bus_becomes_entities() {
         state(&hass, "sensor.ventilation_outdoor_air_temperature").as_deref(),
         Some("-3.5")
     );
-    // The unit said it is a VTC 700: its defrosting entity comes. The VR/VTR one is set aside
-    // until a second reading agrees (below).
+    // The unit said it is a VTC 700: its defrosting entity comes. The VR/VTR one goes once a
+    // second reading agrees (below; the unit test of the model shows it set aside till then).
     until("the VTC's defrosting", || {
         state(&hass, "sensor.ventilation_defrosting").filter(|s| s == "Not defrosting")
     })
     .await;
-    assert!(
-        hass.entities()
-            .get("sensor.ventilation_defrosting_vr")
-            .is_some()
-    );
     assert_eq!(
         state(&hass, "select.ventilation_fan_level").as_deref(),
         Some("Normal")
