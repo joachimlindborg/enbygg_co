@@ -59,9 +59,24 @@ pub struct AppState {
 }
 
 /// Services only admins may call: the PLC manager reads and changes rule files and the
-/// running programs.
+/// running programs, and the `plc_nodes` services that change a node (its program, settings or
+/// firmware) or probe its bus. Listing and watching nodes stays open to every user.
 pub fn admin_only(domain: &str, service: &str) -> bool {
-    domain == "rules" && service != "monitor" && service != "reload"
+    match domain {
+        "rules" => service != "monitor" && service != "reload",
+        "plc_nodes" => service != "list" && service != "monitor",
+        _ => false,
+    }
+}
+
+/// The refusal for an [`admin_only`] service.
+pub fn admin_only_message(domain: &str, service: &str) -> String {
+    let what = if domain == "plc_nodes" {
+        "it changes a PLC node"
+    } else {
+        "it changes rules"
+    };
+    format!("only an administrator can call {domain}.{service}: {what}")
 }
 
 /// `system_log.write`: the frontend reports its own errors here. enbygg logs them.

@@ -250,7 +250,7 @@ async fn api_call_service(
     if crate::admin_only(&domain, &service) && !user.is_admin {
         return message(
             StatusCode::UNAUTHORIZED,
-            "only an administrator can change rules",
+            &crate::admin_only_message(&domain, &service),
         );
     }
     let return_response = query.contains_key("return_response");

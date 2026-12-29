@@ -461,6 +461,10 @@ impl Conn {
                 self.call_service(id, msg);
                 return;
             }
+            "execute_script" => {
+                self.execute_script(id, msg);
+                return;
+            }
             "config/auth_provider/homeassistant/change_password" => {
                 let (current, new) = (
                     str_field("current_password").unwrap_or_default(),
@@ -630,8 +634,9 @@ impl Conn {
             .get("return_response")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if crate::admin_only(&domain, &service) && !self.user.is_admin {
-            let reply = error(id, "unauthorized", "only an administrator can change rules");
+        if !self.may_call(&domain, &service) {
+            let m = crate::admin_only_message(&domain, &service);
+            let reply = error(id, "unauthorized", &m);
             let _ = self.tasks.send(Done::Send(vec![reply]));
             return;
         }
@@ -654,6 +659,181 @@ impl Conn {
             };
             let _ = tx.send(Done::Send(vec![reply]));
         });
+    }
+
+    /// Whether this user may call `domain.service`.
+    fn may_call(&self, domain: &str, service: &str) -> bool {
+        self.user.is_admin || !crate::admin_only(domain, service)
+    }
+
+    /// `execute_script`: what the Actions page sends. Only action steps and a final `stop` are
+    /// run, one after the other, the same way as `call_service`.
+    fn execute_script(&mut self, id: u64, msg: &Map<String, Value>) {
+        let script = match Script::parse(msg.get("sequence")) {
+            Ok(s) => s,
+            Err(m) => {
+                self.outbox.push(error(id, "invalid_format", &m));
+                return;
+            }
+        };
+        // Check every step before running any, so a refused one doesn't leave half done.
+        if let Some(s) = script
+            .steps
+            .iter()
+            .find(|s| !self.may_call(&s.domain, &s.service))
+        {
+            let m = crate::admin_only_message(&s.domain, &s.service);
+            self.outbox.push(error(id, "unauthorized", &m));
+            return;
+        }
+        let ctx = Context::new(Some(self.user.id.clone()));
+        let hass = self.app.hass.clone();
+        let tx = self.tasks.clone();
+        tokio::spawn(async move {
+            let reply = match script.run(&hass, &ctx).await {
+                Ok(response) => result(
+                    id,
+                    json!({ "context": ctx.to_json(), "response": response }),
+                ),
+                Err(e) => error(id, e.ws_code(), &e.to_string()),
+            };
+            let _ = tx.send(Done::Send(vec![reply]));
+        });
+    }
+}
+
+/// An `execute_script` sequence: action steps, maybe ended by a `stop` that returns one of
+/// their responses. Scripts with conditions, delays or variables are not supported: enbygg's
+/// automations are rules.
+#[derive(Debug)]
+struct Script {
+    steps: Vec<Step>,
+    /// The variable the final `stop` returns.
+    returns: Option<String>,
+}
+
+#[derive(Debug)]
+struct Step {
+    domain: String,
+    service: String,
+    data: Map<String, Value>,
+    response_variable: Option<String>,
+}
+
+impl Script {
+    fn parse(sequence: Option<&Value>) -> Result<Self, String> {
+        let steps: Vec<&Value> = match sequence {
+            Some(Value::Array(a)) => a.iter().collect(),
+            Some(v @ Value::Object(_)) => vec![v],
+            _ => return Err("sequence must be a step or a list of steps".into()),
+        };
+        if steps.is_empty() {
+            return Err("the sequence has no steps".into());
+        }
+        let mut script = Script {
+            steps: Vec::new(),
+            returns: None,
+        };
+        let last = steps.len() - 1;
+        for (i, step) in steps.into_iter().enumerate() {
+            let n = i + 1;
+            let Value::Object(step) = step else {
+                return Err(format!("step {n} is not an object"));
+            };
+            let var = match step.get("response_variable") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(_) => return Err(format!("step {n}: response_variable must be a name")),
+            };
+            let allowed: &[&str] = if step.contains_key("stop") {
+                &["stop", "response_variable", "alias"]
+            } else if step.contains_key("action") || step.contains_key("service") {
+                &[
+                    "action",
+                    "service",
+                    "data",
+                    "target",
+                    "response_variable",
+                    "alias",
+                    "metadata",
+                ]
+            } else {
+                let what = step.keys().next().map_or("an empty step", String::as_str);
+                return Err(format!(
+                    "step {n}: only action steps and a final `stop` are supported, not `{what}`"
+                ));
+            };
+            if let Some(k) = step.keys().find(|k| !allowed.contains(&k.as_str())) {
+                return Err(format!("step {n}: `{k}` is not supported here"));
+            }
+            if step.contains_key("stop") {
+                if i != last {
+                    return Err(format!("step {n}: `stop` must be the last step"));
+                }
+                if let Some(v) = &var
+                    && !script
+                        .steps
+                        .iter()
+                        .any(|s| s.response_variable.as_ref() == Some(v))
+                {
+                    return Err(format!(
+                        "step {n}: `stop` returns `{v}`, which no step sets"
+                    ));
+                }
+                script.returns = var;
+                continue;
+            }
+            let action = step
+                .get("action")
+                .or_else(|| step.get("service"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some((domain, service)) = action
+                .split_once('.')
+                .filter(|(d, s)| !d.is_empty() && !s.is_empty())
+            else {
+                return Err(format!(
+                    "step {n}: the action must be domain.service, not `{action}`"
+                ));
+            };
+            let mut data = match step.get("data") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => return Err(format!("step {n}: data must be an object")),
+            };
+            if let Some(target) = step.get("target") {
+                merge_target(&mut data, target);
+            }
+            script.steps.push(Step {
+                domain: domain.to_string(),
+                service: service.to_string(),
+                data,
+                response_variable: var,
+            });
+        }
+        Ok(script)
+    }
+
+    /// Run the steps in order; stop at the first that fails. Returns what `stop` returns.
+    async fn run(
+        self,
+        hass: &enbygg_core::Hass,
+        ctx: &Context,
+    ) -> Result<Value, enbygg_core::ServiceError> {
+        let mut vars: HashMap<String, Value> = HashMap::new();
+        for step in self.steps {
+            let want = step.response_variable.is_some();
+            let response = hass
+                .call_service(&step.domain, &step.service, step.data, ctx.clone(), want)
+                .await?;
+            if let Some(v) = step.response_variable {
+                vars.insert(v, response.unwrap_or(Value::Null));
+            }
+        }
+        Ok(self
+            .returns
+            .and_then(|v| vars.remove(&v))
+            .unwrap_or(Value::Null))
     }
 }
 
@@ -694,7 +874,194 @@ fn entity_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use enbygg_core::service::{SupportsResponse, handler};
     use enbygg_core::{CoreConfig, Hass};
+
+    /// What `test.ping` was called with.
+    type Calls = Arc<parking_lot::Mutex<Vec<Map<String, Value>>>>;
+
+    /// A connection for `user`, with a stand-in `plc_nodes.list` and a `test.ping` that
+    /// records what it was called with.
+    fn conn(admin: bool, dir: &std::path::Path) -> (Conn, mpsc::UnboundedReceiver<Done>, Calls) {
+        let hass = Hass::new(CoreConfig::default());
+        hass.register_service(
+            "plc_nodes",
+            "list",
+            json!({"name": "List", "fields": {}}),
+            SupportsResponse::Only,
+            handler(|_| async { Ok(Some(json!([{"name": "Relay-1CH", "online": true}]))) }),
+        );
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let c = calls.clone();
+        hass.register_service(
+            "test",
+            "ping",
+            json!({"name": "Ping", "fields": {}}),
+            SupportsResponse::None,
+            handler(move |call| {
+                c.lock().push(call.data.clone());
+                async { Ok(None) }
+            }),
+        );
+        let auth = Arc::new(crate::auth::Auth::load(dir));
+        let mut user = auth.add_user("Test", "test", "pw", false).unwrap();
+        user.is_admin = admin;
+        let app = AppState::new(hass, auth, dir, None);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let conn = Conn {
+            app,
+            user,
+            coalesce: false,
+            subs: HashMap::new(),
+            outbox: Vec::new(),
+            tasks: tx,
+        };
+        (conn, rx, calls)
+    }
+
+    async fn execute(
+        conn: &mut Conn,
+        rx: &mut mpsc::UnboundedReceiver<Done>,
+        sequence: Value,
+    ) -> Value {
+        let msg = json!({"id": 7, "type": "execute_script", "sequence": sequence});
+        conn.on_text(&msg.to_string());
+        if let Some(reply) = conn.outbox.pop() {
+            return reply;
+        }
+        match rx.recv().await {
+            Some(Done::Send(mut msgs)) => msgs.remove(0),
+            _ => panic!("no reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_script_returns_the_response_the_actions_page_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut conn, mut rx, _) = conn(true, dir.path());
+        // Exactly what the Actions page sends for an action with a response.
+        let r = execute(
+            &mut conn,
+            &mut rx,
+            json!([
+                {"action": "plc_nodes.list", "data": {}, "target": {},
+                 "response_variable": "service_result"},
+                {"stop": "done", "response_variable": "service_result"}
+            ]),
+        )
+        .await;
+        assert_eq!(r["success"], true, "{r}");
+        assert_eq!(r["id"], 7);
+        assert_eq!(r["result"]["response"][0]["name"], "Relay-1CH", "{r}");
+        assert!(r["result"]["context"]["id"].is_string(), "{r}");
+        // And get_services says it has one, which is why the page asks.
+        let services = conn.app.hass.services().describe();
+        assert_eq!(services["plc_nodes"]["list"]["response"]["optional"], false);
+        assert!(services["test"]["ping"].get("response").is_none());
+    }
+
+    #[tokio::test]
+    async fn execute_script_runs_an_action_without_a_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut conn, mut rx, calls) = conn(true, dir.path());
+        // One step, not a list, and the older `service` key; the target is merged into data.
+        let r = execute(
+            &mut conn,
+            &mut rx,
+            json!({"service": "test.ping", "data": {"n": 1},
+                   "target": {"entity_id": "light.a"}}),
+        )
+        .await;
+        assert_eq!(r["success"], true, "{r}");
+        assert_eq!(r["result"]["response"], Value::Null, "{r}");
+        let calls = calls.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["n"], 1);
+        assert_eq!(calls[0]["entity_id"], "light.a", "{:?}", calls[0]);
+    }
+
+    #[tokio::test]
+    async fn execute_script_reports_an_unknown_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut conn, mut rx, _) = conn(true, dir.path());
+        let r = execute(&mut conn, &mut rx, json!([{"action": "nope.nothing"}])).await;
+        assert_eq!(r["success"], false, "{r}");
+        assert_eq!(r["error"]["code"], "not_found", "{r}");
+    }
+
+    #[tokio::test]
+    async fn execute_script_refuses_a_non_admin_before_running_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut conn, mut rx, calls) = conn(false, dir.path());
+        let r = execute(
+            &mut conn,
+            &mut rx,
+            json!([{"action": "test.ping"}, {"action": "rules.delete", "data": {"file": "a.st"}}]),
+        )
+        .await;
+        assert_eq!(r["success"], false, "{r}");
+        assert_eq!(r["error"]["code"], "unauthorized", "{r}");
+        assert!(calls.lock().is_empty(), "the first step ran anyway");
+        // Changing a PLC node is refused too, through the Actions page as through call_service.
+        for service in [
+            "update_firmware",
+            "settings",
+            "deploy",
+            "command",
+            "modbus_scan",
+        ] {
+            let r = execute(
+                &mut conn,
+                &mut rx,
+                json!([{"action": format!("plc_nodes.{service}"), "data": {"node": "Relay-1CH"}}]),
+            )
+            .await;
+            assert_eq!(r["error"]["code"], "unauthorized", "{service}: {r}");
+            assert!(
+                r["error"]["message"].as_str().unwrap().contains("PLC node"),
+                "{r}"
+            );
+        }
+        assert!(calls.lock().is_empty(), "a refused step ran anyway");
+        // What a non-admin may call still works.
+        let r = execute(&mut conn, &mut rx, json!([{"action": "test.ping"}])).await;
+        assert_eq!(r["success"], true, "{r}");
+    }
+
+    #[tokio::test]
+    async fn execute_script_refuses_steps_it_does_not_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut conn, mut rx, calls) = conn(true, dir.path());
+        for (sequence, says) in [
+            (json!([{"delay": {"seconds": 5}}]), "not `delay`"),
+            (
+                json!([{"action": "test.ping"}, {"wait_template": "x"}]),
+                "step 2",
+            ),
+            (
+                json!([{"stop": "done"}, {"action": "test.ping"}]),
+                "must be the last step",
+            ),
+            (
+                json!([{"action": "test.ping", "continue_on_error": true}]),
+                "`continue_on_error`",
+            ),
+            (
+                json!([{"action": "test.ping"}, {"stop": "x", "response_variable": "r"}]),
+                "no step sets",
+            ),
+            (json!([{"action": "ping"}]), "domain.service"),
+            (json!([]), "no steps"),
+            (json!("test.ping"), "a step or a list"),
+        ] {
+            let r = execute(&mut conn, &mut rx, sequence.clone()).await;
+            assert_eq!(r["success"], false, "{sequence}: {r}");
+            assert_eq!(r["error"]["code"], "invalid_format", "{sequence}: {r}");
+            let m = r["error"]["message"].as_str().unwrap_or_default();
+            assert!(m.contains(says), "{sequence}: {m}");
+        }
+        assert!(calls.lock().is_empty());
+    }
 
     #[tokio::test]
     async fn entity_stream_shapes() {
